@@ -55,7 +55,7 @@ STOP_REASON_CAN_TRANSMIT_FAILED = 6
 STOP_REASON_MODE_LOST = 7
 MOTOR_FAULT_CODE = 0x01
 RETRY_PERIOD_MARGIN_S = 0.05
-FEEDBACK_SILENCE_S = 0.35  # Clearly longer than the node's POWER_LOSS_OUTAGE_S (0.2 s).
+FEEDBACK_SILENCE_S = 0.35  # Clearly longer than the node's POWER_LOSS_OUTAGE_S (0.1 s).
 JOY_PERIOD_S = 0.05  # joy_node's autorepeat_rate of 20 Hz.
 START_BUTTON = 7
 BACK_BUTTON = 6
@@ -881,6 +881,17 @@ class PowerLossReenableTest(NodeTestBase):
                 self.assertEqual(self.firmware.enable_count, expected_enable_count)
                 self.assertEqual(self.firmware.state, STATE_ACTIVE)
                 self.release_all(1.0)  # Keep the next attempt a full retry period away.
+
+    def test_reenables_after_a_short_outage_that_stopped_the_firmware(self):
+        self.enable_by_pad()
+        for motor_id in (1, 2):
+            self.firmware.stop_feedback(motor_id)
+        self.release_all(0.12)  # Just over the firmware's 100 ms feedback timeout.
+        self.firmware.set_state(STATE_DISABLED, STOP_REASON_FEEDBACK_LOST)
+        self.power_on()
+        self.release_all(0.6)
+        self.assertEqual(self.firmware.enable_count, 2)
+        self.assertEqual(self.firmware.state, STATE_ACTIVE)
 
     def test_stop_with_live_motors_is_not_reenabled(self):
         self.enable_by_pad()

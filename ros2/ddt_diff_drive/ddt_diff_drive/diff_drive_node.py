@@ -84,8 +84,10 @@ POWER_LOSS_STOP_REASONS = frozenset({
 })
 POWER_LOSS_RETRY_PERIOD_S = 1.0  # At most one ENABLE attempt per this period.
 # A real 24 V loss silences both motors. A stop whose motors never went silent has a cause on the
-# motor side (mode not entered, ...) and is not undone: ENABLE would only repeat it.
-POWER_LOSS_OUTAGE_S = 0.2
+# motor side (mode not entered, ...) and is not undone: ENABLE would only repeat it. The
+# threshold is the firmware's FEEDBACK_TIMEOUT_MS, so every outage that stops the firmware counts.
+POWER_LOSS_OUTAGE_S = 0.1
+POWER_LOSS_OUTAGE_VALID_S = 5.0  # An outage older than this is not the cause of a stop now.
 POWER_LOSS_MAX_FAILED_ATTEMPTS = 10  # Attempts in a row that never reached ACTIVE.
 LOG_THROTTLE_S = 5.0
 POWER_LOSS_ARMING_SOURCE = "automatic re-enable after power loss"
@@ -237,7 +239,7 @@ class DiffDriveNode(Node):
         self._configured_port = self.get_parameter("port").value
         self._port = find_port(self._configured_port)
         self.declare_parameter("publish_tf", True)
-        self._telemetry = BridgeTelemetry()
+        self._telemetry = BridgeTelemetry(POWER_LOSS_OUTAGE_S)
         self._odometry = OdometryPublisher(self, lambda: self._config)
         self._odometry.is_tf_enabled = self.get_parameter("publish_tf").value
         self._motor_states = MotorStatePublisher(self, self._telemetry)
@@ -252,7 +254,9 @@ class DiffDriveNode(Node):
         self._next_power_loss_attempt_at = 0.0
         # The motors were ACTIVE and nobody disabled them (a failed enable does not count).
         self._is_enable_intended = False
-        self._is_feedback_outage_seen = False  # Both motors went silent since the last ENABLE.
+        # time.monotonic() when both motors were last seen silent since the last ENABLE.
+        self._last_outage_seen_at = None
+        self._outage_reset_at = 0.0
         self._power_loss_failed_attempts = 0
         self._lost_at = 0.0
         self._next_reconnect_at = 0.0
@@ -500,7 +504,8 @@ class DiffDriveNode(Node):
         return is_active
 
     def _begin_arming(self, source: str) -> None:
-        self._is_feedback_outage_seen = False
+        self._last_outage_seen_at = None
+        self._outage_reset_at = time.monotonic()
         self._arming_source = source
         self._disable_requested_at = None
         self._output = WheelTargets()
@@ -686,11 +691,16 @@ class DiffDriveNode(Node):
             self._power_loss_failed_attempts = 0
         if not self._is_enable_intended:
             return
-        silence_s = self._feedback_silence_s(now)
-        if silence_s >= POWER_LOSS_OUTAGE_S:
-            self._is_feedback_outage_seen = True
-        elif self._bridge.state == STATE_ACTIVE and silence_s < FEEDBACK_STALE_S:
-            self._is_feedback_outage_seen = False  # Running on live feedback: nothing pending.
+        if self._feedback_silence_s(now) >= POWER_LOSS_OUTAGE_S:
+            self._last_outage_seen_at = now
+            return
+        ended_at = self._telemetry.last_outage_ended_at
+        if ended_at is not None and ended_at > self._outage_reset_at:
+            self._last_outage_seen_at = ended_at
+
+    def _has_recent_outage(self, now: float) -> bool:
+        return (self._last_outage_seen_at is not None
+                and now - self._last_outage_seen_at <= POWER_LOSS_OUTAGE_VALID_S)
 
     def _are_both_motors_reporting(self, now: float) -> bool:
         # Fresh feedback of both motors with no fault: the power is back. A motor that reports
@@ -707,7 +717,7 @@ class DiffDriveNode(Node):
     def _is_power_loss_reenable_due(self, now: float) -> bool:
         bridge = self._bridge
         if not (self._is_power_loss_reenable_enabled and self._is_enable_intended
-                and self._is_feedback_outage_seen
+                and self._has_recent_outage(now)
                 and self._connection == CONNECTED and self._arming_deadline is None
                 and self._disable_requested_at is None
                 and now >= self._next_power_loss_attempt_at):
