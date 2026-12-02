@@ -1,6 +1,8 @@
 import os
+import select
 import struct
 import unittest
+from unittest import mock
 
 from ddt_bridge import (
     Bridge,
@@ -24,6 +26,57 @@ class DisconnectTest(unittest.TestCase):
         bridge._buffer = bytearray()
         with self.assertRaises(OSError):
             bridge.poll(0.0)
+
+
+class WaitFinishedHookTest(unittest.TestCase):
+    def test_hook_runs_after_the_wait_returns_and_before_reading(self):
+        read_end, write_end = os.pipe()
+        self.addCleanup(os.close, read_end)
+        self.addCleanup(os.close, write_end)
+        events = []
+
+        class RecordingBridge(Bridge):
+            def on_wait_finished(self):
+                events.append("hook")
+
+        bridge = RecordingBridge.__new__(RecordingBridge)
+        bridge._file_descriptor = read_end
+        bridge._buffer = bytearray()
+        bridge.state = None
+        bridge.stop_reason = 0
+        os.write(write_end, encode_frame(TYPE_STATUS, b"\x02\x00"))
+        real_select = select.select
+
+        def recording_select(*arguments):
+            events.append("wait")
+            return real_select(*arguments)
+
+        real_read = os.read
+
+        def recording_read(*arguments):
+            events.append("read")
+            return real_read(*arguments)
+
+        with mock.patch.object(select, "select", recording_select), \
+                mock.patch.object(os, "read", recording_read):
+            bridge.poll(0.0)
+        self.assertEqual(events, ["wait", "hook", "read"])
+
+    def test_hook_runs_when_no_data_arrived(self):
+        read_end, write_end = os.pipe()
+        self.addCleanup(os.close, read_end)
+        self.addCleanup(os.close, write_end)
+        calls = []
+
+        class RecordingBridge(Bridge):
+            def on_wait_finished(self):
+                calls.append(1)
+
+        bridge = RecordingBridge.__new__(RecordingBridge)
+        bridge._file_descriptor = read_end
+        bridge._buffer = bytearray()
+        bridge.poll(0.0)
+        self.assertEqual(calls, [1])
 
 
 class SweepTest(unittest.TestCase):

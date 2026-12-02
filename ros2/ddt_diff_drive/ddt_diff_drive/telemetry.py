@@ -14,14 +14,15 @@ class BridgeTelemetry:
         # time.monotonic() of the feedback that ended the last silence of outage_gap_s or more
         # (both motors silent). The control timer may not run during a short silence, so the
         # gap is measured here, at every feedback. A gap counts only if the node was reading
-        # the port during it: the poll before the one that delivered this feedback ran within
-        # half of outage_gap_s. If the node itself stalled, the frames that piled up are all
-        # read in one poll, stamped with that poll's time, and the gap says nothing about the
+        # the port during it: the wait for the port of the poll before the one that delivered
+        # this feedback returned within half of outage_gap_s before this poll's wait returned.
+        # If the node itself stalled, the frames that piled up are all read in one poll after
+        # the stall, and that poll's wait returns late, so the gap says nothing about the
         # motors.
         self.last_outage_ended_at = None
 
     def note_poll(self, polled_at: float) -> None:
-        """Call at the start of every read of the port."""
+        """Call when the wait for the port returns, before reading it (not before the wait)."""
         self._previous_poll_at = self._current_poll_at
         self._current_poll_at = polled_at
 

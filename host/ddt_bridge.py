@@ -139,6 +139,7 @@ class Bridge:
 
     def poll(self, timeout_seconds: float) -> None:
         readable, _, _ = select.select([self._file_descriptor], [], [], timeout_seconds)
+        self.on_wait_finished()
         if readable:
             data = os.read(self._file_descriptor, 4096)
             if not data:
@@ -176,6 +177,9 @@ class Bridge:
 
     def on_error(self, error_code: int) -> None:
         print(f"ERROR: {ERROR_NAMES.get(error_code, error_code)}", file=sys.stderr)
+
+    def on_wait_finished(self) -> None:
+        """Called when the wait for the port returns, whether or not data arrived, before reading."""
 
     def on_feedback(self, feedback: Feedback) -> None:
         pass

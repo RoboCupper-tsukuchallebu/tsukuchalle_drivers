@@ -181,9 +181,10 @@ class LoggingBridge(Bridge):
         self.last_status_time = None
         super().__init__(port)
 
-    def poll(self, timeout_seconds: float) -> None:
+    def on_wait_finished(self) -> None:
+        # After the wait, not before: if the node stalls inside the wait, the poll time must be
+        # the late one, as the feedback it delivers is.
         self._telemetry.note_poll(time.monotonic())
-        super().poll(timeout_seconds)
 
     def _on_status(self, state: int, stop_reason: int) -> None:
         self.last_status_time = time.monotonic()
