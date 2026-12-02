@@ -88,6 +88,14 @@ class HokuyoComposeTest(unittest.TestCase):
         self.assertEqual(command[0], '/opt/ros/jazzy/lib/urg_node/urg_node_driver')
         self.assertEqual(command[command.index('--params-file') + 1], '/config/hokuyo.yaml')
 
+    def test_logs_are_bounded_while_the_sensor_is_missing(self):
+        # urg_node logs an ERROR about twice a second without the sensor (also when its 12 V is off).
+        service = self.services['hokuyo']
+        self.assertEqual(service['logging']['driver'], 'json-file')
+        self.assertEqual(service['logging']['options'], {'max-size': '10m', 'max-file': '3'})
+        # no ROS log file in /tmp/ros_log (it would live in the container's writable layer)
+        self.assertIn('--disable-external-lib-logs', service['command'])
+
 
 if __name__ == '__main__':
     unittest.main()

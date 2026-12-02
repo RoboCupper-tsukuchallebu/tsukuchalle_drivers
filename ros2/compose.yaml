@@ -157,6 +157,9 @@ services:
   # Parameters: config/hokuyo.yaml (serial_port, laser_frame_id, angle_min/max).
   # Without the sensor urg_node does not exit: it logs "Error connecting to Hokuyo" every 0.5 s and connects by itself once the
   # sensor is there (also after a replug). restart: on-failure only covers a crash.
+  # That error line (about 2 per second, also when only the 12 V of the sensor is off) must not fill the disk: docker's own log is
+  # rotated here (ros-common has no limit), and --disable-external-lib-logs stops the ROS log file in /tmp/ros_log (it lives in the
+  # container's writable layer, which `restart` keeps). stdout (docker logs) and /rosout stay.
   # profiles: like the Velodyne, a plain `docker compose up -d` must not start it (a robot without the sensor would log the error forever).
   hokuyo:
     <<: *ros-common
@@ -171,8 +174,16 @@ services:
       - "c 166:* rmw"
     group_add:
       - "${TSUKUCHALLE_DIALOUT_GID:-20}"
+    # Not narrowed to /dev/hokuyo: `devices:` is fixed at container creation, so the container could not start while the sensor
+    # is off, and the ttyACM major (166) is shared with the drive board. A wrong serial_port could reach /dev/ddt_board.
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
     command:
       - /opt/ros/jazzy/lib/urg_node/urg_node_driver
       - --ros-args
+      - --disable-external-lib-logs
       - --params-file
       - /config/hokuyo.yaml

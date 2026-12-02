@@ -229,6 +229,9 @@ jobs:
           docker logs hokuyo-no-sensor 2>&1 | tail -n 6
           test "$(docker inspect -f '{{.State.Running}}' hokuyo-no-sensor)" = true
           docker logs hokuyo-no-sensor 2>&1 | grep -q 'Could not open serial Hokuyo'
+          # No ROS log file: it would grow with the error line (repeated every 0.5 s; docker's own log is rotated by compose).
+          # Check before any `ros2` command below: the ros2 CLI makes /tmp/ros_log for its own logs.
+          docker exec hokuyo-no-sensor test ! -e /tmp/ros_log
           docker exec hokuyo-no-sensor /ws/ros2/docker-entrypoint.sh ros2 param get /urg_node laser_frame_id | grep -q hokuyo_link
           docker exec hokuyo-no-sensor /ws/ros2/docker-entrypoint.sh ros2 topic list | grep -qx /scan
           docker rm -f hokuyo-no-sensor
