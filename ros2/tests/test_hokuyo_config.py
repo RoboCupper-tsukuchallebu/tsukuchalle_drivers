@@ -3,7 +3,6 @@
 import json
 import math
 import os
-import re
 import subprocess
 import unittest
 from pathlib import Path
@@ -27,14 +26,16 @@ def load_compose_services(*profiles):
 class HokuyoParametersTest(unittest.TestCase):
     def setUp(self):
         config = yaml.safe_load((ROOT / 'ros2/config/hokuyo.yaml').read_text())
-        self.parameters = config['urg_node2']['ros__parameters']
+        self.parameters = config['urg_node']['ros__parameters']
 
     def test_contract(self):
         self.assertEqual(self.parameters['serial_port'], '/dev/hokuyo')
-        self.assertEqual(self.parameters['frame_id'], 'hokuyo_link')
+        # urg_node calls it laser_frame_id; a plain frame_id would be ignored and the frame would stay "laser".
+        self.assertEqual(self.parameters['laser_frame_id'], 'hokuyo_link')
+        self.assertNotIn('frame_id', self.parameters)
 
     def test_serial_connection_only(self):
-        # urg_node2 uses Ethernet as soon as ip_address is not empty.
+        # urg_node uses Ethernet as soon as ip_address is not empty.
         self.assertNotIn('ip_address', self.parameters)
 
     def test_default_angles_are_the_whole_range_of_the_utm_30lx(self):
@@ -82,15 +83,10 @@ class HokuyoComposeTest(unittest.TestCase):
         self.assertTrue(targets['/config/hokuyo.yaml']['read_only'])
         self.assertTrue(targets['/config/hokuyo.yaml']['source'].endswith('ros2/config/hokuyo.yaml'))
 
-    def test_command_launches_the_lifecycle_node_with_the_mounted_parameters(self):
+    def test_command_runs_urg_node_with_the_mounted_parameters(self):
         command = self.services['hokuyo']['command']
-        self.assertEqual(command[:4], ['ros2', 'launch', 'tsukuchalle_hokuyo', 'hokuyo.launch.py'])
-        self.assertIn('params_file:=/config/hokuyo.yaml', command)
-
-    def test_launch_file_configures_and_activates_the_node(self):
-        launch_file = (ROOT / 'ros2/tsukuchalle_hokuyo/launch/hokuyo.launch.py').read_text()
-        for transition in ('TRANSITION_CONFIGURE', 'TRANSITION_ACTIVATE'):
-            self.assertRegex(launch_file, re.escape(transition))
+        self.assertEqual(command[0], '/opt/ros/jazzy/lib/urg_node/urg_node_driver')
+        self.assertEqual(command[command.index('--params-file') + 1], '/config/hokuyo.yaml')
 
 
 if __name__ == '__main__':

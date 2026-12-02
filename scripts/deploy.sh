@@ -75,7 +75,7 @@ MESSAGE
 fi
 if [[ " ${imageSelections[*]} " == *" ddt "* ]]; then
     cat <<'MESSAGE'
-Hokuyo UTM-30LX (urg_node2 is in the ddt image; plug the sensor in after install.sh, see README):
+Hokuyo UTM-30LX (urg_node is in the ddt image; plug the sensor in after install.sh, see README):
   docker compose --profile hokuyo up -d hokuyo
 MESSAGE
 fi

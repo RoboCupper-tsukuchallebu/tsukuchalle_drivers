@@ -153,10 +153,11 @@ services:
       - calibration:=/ws/install/tsukuchalle_velodyne/share/tsukuchalle_velodyne/config/32db.yaml
 
   # Hokuyo UTM-30LX (USB, 2D LiDAR at the lower front of the body) to /scan (sensor_msgs/LaserScan, frame_id hokuyo_link).
-  # Only for obstacle detection, not for localization. Same image as drive (ddt-can-bridge-ros2): urg_node2 is built into it.
-  # urg_node2 is a lifecycle node, so the command is a launch file that configures and activates it (it exits when the
-  # sensor cannot be opened, and restart then tries again). Parameters: config/hokuyo.yaml (serial_port, frame_id, angle_min/max).
-  # profiles: like the Velodyne, a plain `docker compose up -d` must not start it (a robot without the sensor would restart it forever).
+  # Only for obstacle detection, not for localization. Same image as drive (ddt-can-bridge-ros2): ros-jazzy-urg-node (apt).
+  # Parameters: config/hokuyo.yaml (serial_port, laser_frame_id, angle_min/max).
+  # Without the sensor urg_node does not exit: it logs "Error connecting to Hokuyo" every 0.5 s and connects by itself once the
+  # sensor is there (also after a replug). restart: on-failure only covers a crash.
+  # profiles: like the Velodyne, a plain `docker compose up -d` must not start it (a robot without the sensor would log the error forever).
   hokuyo:
     <<: *ros-common
     profiles: [hokuyo]
@@ -171,8 +172,7 @@ services:
     group_add:
       - "${TSUKUCHALLE_DIALOUT_GID:-20}"
     command:
-      - ros2
-      - launch
-      - tsukuchalle_hokuyo
-      - hokuyo.launch.py
-      - params_file:=/config/hokuyo.yaml
+      - /opt/ros/jazzy/lib/urg_node/urg_node_driver
+      - --ros-args
+      - --params-file
+      - /config/hokuyo.yaml

@@ -213,24 +213,25 @@ jobs:
             -v "$PWD/ros2/config:/config:ro" ddt-can-bridge-ros2:ci "$executable" --ros-args \
             --params-file /config/teleop_twist_joy.yaml > teleop-start.log 2>&1 & sleep 5; cat teleop-start.log
           grep -q 'speed limits:' teleop-start.log
-      # urg_node2 is built from source in this image (ros2/Dockerfile). The service command is run as it is, without the
-      # sensor: urg_node2 says it cannot open /dev/hokuyo, the launch file exits with status 1 (so `restart: on-failure`
-      # tries again; status 0 would not be restarted). This covers the libraries, the launch file and the parameter file.
-      - name: hokuyo service command starts urg_node2 and exits with status 1 when there is no sensor
+      # ros-jazzy-urg-node (apt) is in this image. The service command is run as it is, without the sensor: urg_node does not
+      # exit, it says it cannot open /dev/hokuyo and retries every 0.5 s (so it connects by itself when the sensor appears).
+      - name: hokuyo service command starts urg_node, stays up without the sensor and has the contract parameters
         run: |
           sudo apt-get install -y --no-install-recommends python3-yaml
           python3 ros2/tests/test_hokuyo_config.py -v
           export DDT_SERIAL_DEVICE=/dev/null
           readarray -t hokuyo_command < <(docker compose -f ros2/compose.yaml --profile hokuyo config --format json |
             jq -r '.services.hokuyo.command[]')
-          docker run --rm --entrypoint test ddt-can-bridge-ros2:ci -x /ws/install/urg_node2/lib/urg_node2/urg_node2_node
-          status=0
-          docker run --rm --network host --ipc host --pid host --init --user 1000:1000 -e TSUKUCHALLE_UID=1000 \
-            -v "$PWD/ros2/config:/config:ro" ddt-can-bridge-ros2:ci "${hokuyo_command[@]}" > hokuyo-start.log 2>&1 || status=$?
-          cat hokuyo-start.log
-          test "$status" -eq 1
-          grep -q 'Could not open serial Hokuyo' hokuyo-start.log
-          grep -q '/dev/hokuyo' hokuyo-start.log
+          docker run --rm --entrypoint test ddt-can-bridge-ros2:ci -x "${hokuyo_command[0]}"
+          docker run -d --name hokuyo-no-sensor --network host --ipc host --pid host --init --user 1000:1000 \
+            -e TSUKUCHALLE_UID=1000 -v "$PWD/ros2/config:/config:ro" ddt-can-bridge-ros2:ci "${hokuyo_command[@]}"
+          sleep 10
+          docker logs hokuyo-no-sensor 2>&1 | tail -n 6
+          test "$(docker inspect -f '{{.State.Running}}' hokuyo-no-sensor)" = true
+          docker logs hokuyo-no-sensor 2>&1 | grep -q 'Could not open serial Hokuyo'
+          docker exec hokuyo-no-sensor /ws/ros2/docker-entrypoint.sh ros2 param get /urg_node laser_frame_id | grep -q hokuyo_link
+          docker exec hokuyo-no-sensor /ws/ros2/docker-entrypoint.sh ros2 topic list | grep -qx /scan
+          docker rm -f hokuyo-no-sensor
       # No `port` and no board: the node gets as far as its own "expected one board" error, which comes after
       # rcl made its log directory. 4242 has no passwd entry, so there is no HOME: this fails if ROS_LOG_DIR /
       # ROS_HOME are not set in the image (1000 is the real case; the base image's `ubuntu` user hides it).

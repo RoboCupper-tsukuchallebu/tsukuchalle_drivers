@@ -284,13 +284,13 @@ docker run --rm --network host --ipc host --pid host --user "$(id -u):$(id -g)" 
 
 ### Hokuyo UTM-30LX（2D LiDAR）
 
-車体の前の下のほうに付けた Hokuyo UTM-30LX（USB 接続）を `/scan`（`sensor_msgs/LaserScan`、`frame_id` は `hokuyo_link`）にします。**用途は障害物の判定だけで、位置推定には使いません。** Hokuyo 公式の ROS 2 ドライバ urg_node2 を、`drive` と同じ `ddt` のイメージ（`ddt-can-bridge-ros2`）に入れています。Jazzy の apt には無いので、`ros2/Dockerfile` が固定したコミットのソースをビルドします（依存の経緯は [#42](https://github.com/RoboCupper-tsukuchallebu/tsukuchalle_drivers/issues/42)）。送るには `scripts/deploy.sh <ロボットのSSH先> ddt`（または `all`）です。
+車体の前の下のほうに付けた Hokuyo UTM-30LX（USB 接続）を `/scan`（`sensor_msgs/LaserScan`、`frame_id` は `hokuyo_link`）にします。**用途は障害物の判定だけで、位置推定には使いません。** ドライバは apt の `ros-jazzy-urg-node`（ros-drivers 製、BSD。`urg_node_driver`）で、`drive` と同じ `ddt` のイメージ（`ddt-can-bridge-ros2`）に入れています（ユーザー決定 2026-12-02。経緯は [#42](https://github.com/RoboCupper-tsukuchallebu/tsukuchalle_drivers/issues/42)）。送るには `scripts/deploy.sh <ロボットのSSH先> ddt`（または `all`）です。
 
 | 項目 | 内容 |
 |---|---|
 | サービス | `hokuyo`（`profiles: [hokuyo]`、`restart: on-failure`。`drive` と同じく `/dev` を丸ごと見て、`dialout` の GID を足す） |
 | 出すもの | `/scan`（`sensor_msgs/LaserScan`、`frame_id: hokuyo_link`、UTM-30LX は約 40 Hz） |
-| 設定 | `config/hokuyo.yaml`（`serial_port: /dev/hokuyo`、`frame_id`、`angle_min` / `angle_max`）。コンテナの `/config/hokuyo.yaml` に read-only でマウント |
+| 設定 | `config/hokuyo.yaml`（`serial_port: /dev/hokuyo`、`laser_frame_id`、`angle_min` / `angle_max`）。コンテナの `/config/hokuyo.yaml` に read-only でマウント |
 | デバイス | `/dev/hokuyo`（udev ルール。`ttyACM` の番号には頼らない） |
 
 つなぎ方と起動（ロボット PC の `~/ddt-can-bridge/`）:
@@ -314,11 +314,11 @@ docker run --rm --network host --ipc host --pid host --user "$(id -u):$(id -g)" 
 
 - UTM-30LX は USB から給電されません（USB は通信だけ）。別に電源をつなぎます（定格は Hokuyo の仕様書で確かめてください）。
 - **車体に当たる角度を切る**: `config/hokuyo.yaml` の `angle_min` / `angle_max`（rad。センサーの正面が 0、反時計回りが正。既定は全範囲の ±135°、つまり ±2.356194）を狭めます。例えば ±100° なら `-1.745329` と `1.745329` です。切った範囲は `/scan` の `angle_min` / `angle_max` に入り、`ranges` の長さも短くなるので、使う側は配列の長さでなく `angle_min` と `angle_increment` から角度を求めてください。どの角度が車体に当たるかは、取り付けてから `ros2 topic echo /scan` の `ranges`（近い値が続く範囲）で確かめます。角度は 0.25° 刻みで丸められます。反映は、`scripts/deploy.sh <ロボットのSSH先> ddt` で `config/` を送るか、ロボット PC のファイルを直したあと `docker compose --profile hokuyo up -d --force-recreate hokuyo` します（イメージの作り直しは要りません）。
-- urg_node2 はライフサイクルノードで、起動しただけでは何も出しません。`ros2/tsukuchalle_hokuyo/launch/hokuyo.launch.py` が configure と activate を送ります（上流の `urg_node2.launch.py` は Ethernet 用の設定を決め打ちで読むので使いません）。状態は `docker compose exec hokuyo /ws/ros2/docker-entrypoint.sh ros2 lifecycle get /urg_node2`（`active [3]` が正常）。
-- センサーが無い・開けないとき: `Could not open serial Hokuyo` を出して**終了コード 1 で終了**し、`restart: on-failure` で Docker が再試行します（その間 `/scan` は出ません）。使う側は `/scan` が途絶えたことを検知してください。起動した後に USB を抜いたときは urg_node2 が自分で再接続を試みます（実機では未確認）。
+- フレームの名前のパラメータは `laser_frame_id` です（`frame_id` と書くと無視され、`laser` のままになります）。
+- センサーが無い・開けないとき: urg_node は**終了しません**。`Error connecting to Hokuyo: Could not open serial Hokuyo` を 0.5 秒ごとに ERROR で出し続け、センサーがつながると自分で接続します（起動後に USB を抜いたときも同じ再接続のはずですが、実機では未確認）。この間 `/scan` は出ません（トピックは見えるだけです）。使う側は `/scan` が途絶えたことを検知してください。ログが増え続けるので、つないでいないロボットでは起動しないでください（`restart: on-failure` はノードが落ちたときだけ効きます）。
 - `profiles: [hokuyo]` なので、`--profile hokuyo` を付けない `docker compose up -d` では起動しません。**`down` も `--profile hokuyo` を付けないと、このコンテナが残ります。**
 - 2 台目の Hokuyo の USB 機器をつなぐと、`/dev/hokuyo` はどちらか一方になります（udev ルールがベンダーIDだけのため）。
-- `hokuyo_link` の TF（取り付け位置と向き）は、このリポジトリでは出しません。
+- `hokuyo_link` の TF（取り付け位置と向き）は、このリポジトリでは出しません（tsukuchalle_description の静的 TF。同リポジトリの PR #16 でマージ済み）。
 
 ### ロボット PC の電池（`host_monitor`）
 
