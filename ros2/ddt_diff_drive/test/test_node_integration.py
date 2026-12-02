@@ -893,6 +893,16 @@ class PowerLossReenableTest(NodeTestBase):
         self.assertEqual(self.firmware.enable_count, 2)
         self.assertEqual(self.firmware.state, STATE_ACTIVE)
 
+    def test_a_stalled_node_does_not_see_an_outage(self):
+        self.enable_by_pad()
+        for stop_reason in (STOP_REASON_MODE_LOST, STOP_REASON_ARMING_TIMEOUT):
+            with self.subTest(stop_reason):
+                self.firmware.set_state(STATE_DISABLED, stop_reason)  # The motors keep reporting.
+                time.sleep(0.15)  # The executor does not run: the frames pile up in the port.
+                self.release_all(1.5)
+                self.assertEqual(self.firmware.enable_count, 1)
+                self.assertEqual(self.firmware.state, STATE_DISABLED)
+
     def test_stop_with_live_motors_is_not_reenabled(self):
         self.enable_by_pad()
         for stop_reason in (STOP_REASON_CAN_TRANSMIT_FAILED, STOP_REASON_MODE_LOST,

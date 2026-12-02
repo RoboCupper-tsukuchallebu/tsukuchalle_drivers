@@ -181,6 +181,10 @@ class LoggingBridge(Bridge):
         self.last_status_time = None
         super().__init__(port)
 
+    def poll(self, timeout_seconds: float) -> None:
+        self._telemetry.note_poll(time.monotonic())
+        super().poll(timeout_seconds)
+
     def _on_status(self, state: int, stop_reason: int) -> None:
         self.last_status_time = time.monotonic()
         super()._on_status(state, stop_reason)
@@ -602,6 +606,7 @@ class DiffDriveNode(Node):
         try:
             port = find_port(self._configured_port)
             self._bridge = LoggingBridge(port, self.get_logger(), self._telemetry, self._odometry)
+            self._telemetry.reset_outage_tracking()
         except (OSError, RuntimeError, termios.error) as error:
             self.get_logger().warn(f"reconnect failed: {error}", throttle_duration_sec=5.0)
             return

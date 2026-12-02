@@ -9,14 +9,37 @@ class BridgeTelemetry:
         self.feedbacks: dict[int, tuple[Feedback, float]] = {}
         self._outage_gap_s = outage_gap_s
         self._newest_received_at = None
+        self._previous_poll_at = None
+        self._current_poll_at = None
         # time.monotonic() of the feedback that ended the last silence of outage_gap_s or more
         # (both motors silent). The control timer may not run during a short silence, so the
-        # gap is measured here, at every feedback.
+        # gap is measured here, at every feedback. A gap counts only if the node was reading
+        # the port during it: the poll before the one that delivered this feedback ran within
+        # half of outage_gap_s. If the node itself stalled, the frames that piled up are all
+        # read in one poll, stamped with that poll's time, and the gap says nothing about the
+        # motors.
         self.last_outage_ended_at = None
+
+    def note_poll(self, polled_at: float) -> None:
+        """Call at the start of every read of the port."""
+        self._previous_poll_at = self._current_poll_at
+        self._current_poll_at = polled_at
+
+    def reset_outage_tracking(self) -> None:
+        """A new port: the time since the last feedback of the old one is not a silence."""
+        self._newest_received_at = None
+        self._previous_poll_at = None
+        self._current_poll_at = None
+
+    def _was_polling_during_gap(self) -> bool:
+        if self._previous_poll_at is None or self._current_poll_at is None:
+            return False
+        return self._current_poll_at - self._previous_poll_at <= self._outage_gap_s / 2
 
     def record(self, feedback: Feedback, received_at: float) -> None:
         if (self._newest_received_at is not None
-                and received_at - self._newest_received_at >= self._outage_gap_s):
+                and received_at - self._newest_received_at >= self._outage_gap_s
+                and self._was_polling_during_gap()):
             self.last_outage_ended_at = received_at
         self._newest_received_at = received_at
         self.feedbacks[feedback.motor_id] = (feedback, received_at)
