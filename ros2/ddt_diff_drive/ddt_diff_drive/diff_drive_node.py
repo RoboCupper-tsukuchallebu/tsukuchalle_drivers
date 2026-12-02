@@ -622,6 +622,7 @@ class DiffDriveNode(Node):
         elif now > self._reconnected_at + self._auto_reenable_wait_s:  # Live: edits apply.
             self._connection = CONNECTED
             self._was_enabled = False
+            self._is_enable_intended = False  # Stay DISABLED until a person enables again.
             self.get_logger().error(
                 "auto re-enable abandoned: sticks or deadman not neutral within "
                 f"{self._auto_reenable_wait_s} s; staying DISABLED until enabled by hand")

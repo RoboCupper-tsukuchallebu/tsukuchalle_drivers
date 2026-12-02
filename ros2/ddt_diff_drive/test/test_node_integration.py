@@ -849,9 +849,8 @@ class PowerLossReenableTest(NodeTestBase):
         self.spin_for(0.3, forward_twist())
         self.power_on()
         deadline = time.monotonic() + 3.0
-        while self.firmware.state != STATE_ACTIVE and time.monotonic() < deadline:
+        while not self.firmware.velocities and time.monotonic() < deadline:
             self.spin_for(0.02, forward_twist())
-        self.spin_for(0.1, forward_twist())
         self.assertEqual(self.firmware.state, STATE_ACTIVE)
         self.assertLessEqual(abs(self.firmware.velocities[0][0]), 4)
 
