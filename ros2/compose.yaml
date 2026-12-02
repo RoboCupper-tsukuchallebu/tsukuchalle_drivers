@@ -151,3 +151,28 @@ services:
       - --ros-args
       - -p
       - calibration:=/ws/install/tsukuchalle_velodyne/share/tsukuchalle_velodyne/config/32db.yaml
+
+  # Hokuyo UTM-30LX (USB, 2D LiDAR at the lower front of the body) to /scan (sensor_msgs/LaserScan, frame_id hokuyo_link).
+  # Only for obstacle detection, not for localization. Same image as drive (ddt-can-bridge-ros2): urg_node2 is built into it.
+  # urg_node2 is a lifecycle node, so the command is a launch file that configures and activates it (it exits when the
+  # sensor cannot be opened, and restart then tries again). Parameters: config/hokuyo.yaml (serial_port, frame_id, angle_min/max).
+  # profiles: like the Velodyne, a plain `docker compose up -d` must not start it (a robot without the sensor would restart it forever).
+  hokuyo:
+    <<: *ros-common
+    profiles: [hokuyo]
+    restart: on-failure     # no motor-safety reason to stay down
+    # Same as drive: /dev is mounted whole so /dev/hokuyo is seen again after USB re-enumeration (a replug can give another
+    # ttyACM number); 166 is the ttyACM major number. /dev/hokuyo -> ttyACM* is root:dialout 0660 (udev rule).
+    volumes:
+      - /dev:/dev
+      - ./config/hokuyo.yaml:/config/hokuyo.yaml:ro
+    device_cgroup_rules:
+      - "c 166:* rmw"
+    group_add:
+      - "${TSUKUCHALLE_DIALOUT_GID:-20}"
+    command:
+      - ros2
+      - launch
+      - tsukuchalle_hokuyo
+      - hokuyo.launch.py
+      - params_file:=/config/hokuyo.yaml

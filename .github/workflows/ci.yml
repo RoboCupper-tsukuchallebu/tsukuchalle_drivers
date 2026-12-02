@@ -98,7 +98,7 @@ jobs:
       - name: Compose runs every service as TSUKUCHALLE_UID with the device groups
         run: |
           export DDT_SERIAL_DEVICE=/dev/null
-          show() { docker compose -f ros2/compose.yaml --profile velodyne --profile keyboard config --format json |
+          show() { docker compose -f ros2/compose.yaml --profile velodyne --profile keyboard --profile hokuyo config --format json |
             jq -r '.services | to_entries[] | [.key, .value.user, .value.environment.TSUKUCHALLE_UID,
               (.value.group_add // [] | join(",")), (.value.environment.ROS_AUTOMATIC_DISCOVERY_RANGE // "-")] | @tsv'; }
           show | tee compose-default.tsv
@@ -107,6 +107,7 @@ jobs:
             grep -qxP "$service\t1000:1000\t1000\t\t-" compose-default.tsv
           done
           grep -qxP 'drive\t1000:1000\t1000\t20\t-' compose-default.tsv
+          grep -qxP 'hokuyo\t1000:1000\t1000\t20\t-' compose-default.tsv
           grep -qxP 'joy\t1000:1000\t1000\t995\t-' compose-default.tsv
           # the temporary root operation of the README
           TSUKUCHALLE_UID=0 TSUKUCHALLE_GID=0 show | cut -f2,3 | sort -u | tee compose-root.tsv
@@ -212,6 +213,24 @@ jobs:
             -v "$PWD/ros2/config:/config:ro" ddt-can-bridge-ros2:ci "$executable" --ros-args \
             --params-file /config/teleop_twist_joy.yaml > teleop-start.log 2>&1 & sleep 5; cat teleop-start.log
           grep -q 'speed limits:' teleop-start.log
+      # urg_node2 is built from source in this image (ros2/Dockerfile). The service command is run as it is, without the
+      # sensor: urg_node2 says it cannot open /dev/hokuyo, the launch file exits with status 1 (so `restart: on-failure`
+      # tries again; status 0 would not be restarted). This covers the libraries, the launch file and the parameter file.
+      - name: hokuyo service command starts urg_node2 and exits with status 1 when there is no sensor
+        run: |
+          sudo apt-get install -y --no-install-recommends python3-yaml
+          python3 ros2/tests/test_hokuyo_config.py -v
+          export DDT_SERIAL_DEVICE=/dev/null
+          readarray -t hokuyo_command < <(docker compose -f ros2/compose.yaml --profile hokuyo config --format json |
+            jq -r '.services.hokuyo.command[]')
+          docker run --rm --entrypoint test ddt-can-bridge-ros2:ci -x /ws/install/urg_node2/lib/urg_node2/urg_node2_node
+          status=0
+          docker run --rm --network host --ipc host --pid host --init --user 1000:1000 -e TSUKUCHALLE_UID=1000 \
+            -v "$PWD/ros2/config:/config:ro" ddt-can-bridge-ros2:ci "${hokuyo_command[@]}" > hokuyo-start.log 2>&1 || status=$?
+          cat hokuyo-start.log
+          test "$status" -eq 1
+          grep -q 'Could not open serial Hokuyo' hokuyo-start.log
+          grep -q '/dev/hokuyo' hokuyo-start.log
       # No `port` and no board: the node gets as far as its own "expected one board" error, which comes after
       # rcl made its log directory. 4242 has no passwd entry, so there is no HOME: this fails if ROS_LOG_DIR /
       # ROS_HOME are not set in the image (1000 is the real case; the base image's `ubuntu` user hides it).
