@@ -33,7 +33,12 @@ from ddt_diff_drive.ddt_bridge import (
     encode_frame,
 )
 from ddt_diff_drive import diff_drive_node
-from ddt_diff_drive.diff_drive_node import JOY_STALE_S, STATE_WAIT_S, DiffDriveNode
+from ddt_diff_drive.diff_drive_node import (
+    JOY_STALE_S,
+    POWER_LOSS_RETRY_PERIOD_S,
+    STATE_WAIT_S,
+    DiffDriveNode,
+)
 
 
 STATE_ARMING = 1
@@ -42,6 +47,15 @@ STATUS_PERIOD_S = 0.1
 ARMING_DELAY_S = 0.15
 FEEDBACK_PERIOD_S = 0.01  # Per motor, as the firmware reports.
 STOPPING_DELAY_S = 0.2
+ARMING_TIMEOUT_S = 0.5  # As the firmware's ARMING_TIMEOUT_MS.
+STOP_REASON_FEEDBACK_LOST = 3
+STOP_REASON_MOTOR_FAULT = 4
+STOP_REASON_ARMING_TIMEOUT = 5
+STOP_REASON_CAN_TRANSMIT_FAILED = 6
+STOP_REASON_MODE_LOST = 7
+MOTOR_FAULT_CODE = 0x01
+RETRY_PERIOD_MARGIN_S = 0.05
+FEEDBACK_SILENCE_S = 0.35  # Clearly longer than the node's POWER_LOSS_OUTAGE_S (0.1 s).
 JOY_PERIOD_S = 0.05  # joy_node's autorepeat_rate of 20 Hz.
 START_BUTTON = 7
 BACK_BUTTON = 6
@@ -70,6 +84,8 @@ class FakeFirmware:
         self.enable_count = 0
         self.disable_count = 0
         self.ignored_enable = False  # Simulates an ENABLE that never reaches ACTIVE.
+        self.arming_failures_remaining = 0  # ENABLEs that end in DISABLED, arming timeout.
+        self.enable_times = []  # time.monotonic() of every ENABLE received.
         self.frames_to_drop = 0  # Simulates DISABLE frames that are lost.
         self.is_status_sent = True  # False simulates a board that opens but stays silent.
         self._buffer = bytearray()
@@ -119,6 +135,8 @@ class FakeFirmware:
         now = time.monotonic()
         if self._pending and now >= self._pending[0]:
             self.state = self._pending[1]
+            if self._pending[2] is not None:
+                self.stop_reason = self._pending[2]
             self._pending = None
         self._send_feedbacks(now)
         if self.is_status_sent and now - self._last_status_time >= STATUS_PERIOD_S:
@@ -148,6 +166,7 @@ class FakeFirmware:
     def set_state(self, state: int, stop_reason: int = 0) -> None:
         self.state = state
         self.stop_reason = stop_reason
+        self._pending = None
         os.write(self.controller_fd, encode_frame(TYPE_STATUS, bytes([state, stop_reason])))
 
     def _service(self) -> None:
@@ -160,17 +179,23 @@ class FakeFirmware:
             # DISABLED; DISABLE in ARMING or ACTIVE goes through STOPPING to DISABLED.
             if message_type == TYPE_ENABLE:
                 self.enable_count += 1
+                self.enable_times.append(time.monotonic())
                 self.stop_reason = 0
                 if self.state == STATE_DISABLED and not self.ignored_enable:
                     self.state = STATE_ARMING
-                    self._pending = (time.monotonic() + ARMING_DELAY_S, STATE_ACTIVE)
+                    if self.arming_failures_remaining > 0:
+                        self.arming_failures_remaining -= 1
+                        self._pending = (time.monotonic() + ARMING_TIMEOUT_S, STATE_DISABLED,
+                                         STOP_REASON_ARMING_TIMEOUT)
+                    else:
+                        self._pending = (time.monotonic() + ARMING_DELAY_S, STATE_ACTIVE, None)
             elif message_type == TYPE_DISABLE:
                 self.disable_count += 1
                 if self.frames_to_drop > 0:
                     self.frames_to_drop -= 1
                 elif self.state in (STATE_ARMING, STATE_ACTIVE):
                     self.state = STATE_STOPPING
-                    self._pending = (time.monotonic() + STOPPING_DELAY_S, STATE_DISABLED)
+                    self._pending = (time.monotonic() + STOPPING_DELAY_S, STATE_DISABLED, None)
             elif message_type == TYPE_SET_VELOCITY and self.state == STATE_ACTIVE:
                 self.velocities.append(struct.unpack("<hh", payload))
             elif message_type == TYPE_SET_VELOCITY:
@@ -673,17 +698,32 @@ class DiffDriveNodeTest(NodeTestBase):
         self.release_all(1.0)
         self.assert_reenabled_count(1)
 
-    def test_firmware_that_stopped_itself_before_the_disconnect_is_not_reenabled(self):
-        self.firmware.ignored_enable = True
-        self.release_all()
-        self.press(0.1, [START_BUTTON])  # The node waits for ACTIVE for STATE_WAIT_S.
-        self.firmware.set_state(STATE_DISABLED, 5)  # arming timeout
+    def test_motor_fault_stop_before_the_disconnect_is_not_reenabled(self):
+        self.enable_by_pad()
+        self.firmware.set_state(STATE_DISABLED, STOP_REASON_MOTOR_FAULT)
         self.spin_for(0.15)
-        self.firmware.ignored_enable = False
         self.unplug_and_replug()
         self.release_all(2.0)
         self.assertEqual(self.firmware.enable_count, 1)
         self.assertEqual(self.firmware.state, STATE_DISABLED)
+
+    def test_manual_disable_before_the_disconnect_is_not_reenabled_after_a_power_loss_stop(self):
+        self.enable_by_pad()
+        self.firmware.set_state(STATE_DISABLED, STOP_REASON_FEEDBACK_LOST)
+        self.press(0.1, [BACK_BUTTON])
+        self.release_all(0.15)
+        self.unplug_and_replug()
+        self.release_all(2.0)
+        self.assertEqual(self.firmware.enable_count, 1)
+        self.assertEqual(self.firmware.state, STATE_DISABLED)
+
+    def test_power_loss_stop_before_the_disconnect_is_reenabled_after_the_replug(self):
+        self.enable_by_pad()
+        self.firmware.set_state(STATE_DISABLED, STOP_REASON_FEEDBACK_LOST)
+        self.spin_for(0.15)
+        self.unplug_and_replug()
+        self.release_all(2.0)
+        self.assert_reenabled_count(2)
 
     def test_status_that_went_silent_before_the_disconnect_is_not_trusted(self):
         self.enable_by_pad()
@@ -755,6 +795,346 @@ class DiffDriveNodeTest(NodeTestBase):
                 results = self.node.set_parameters(
                     [Parameter("auto_reenable_wait_s", value=seconds)])
                 self.assertFalse(results[0].successful)
+
+
+class PowerLossReenableTest(NodeTestBase):
+    """The 24 V supply goes away while the board stays on USB power (Issue #44)."""
+
+    def setUp(self):
+        super().setUp()
+        self.power_on()
+
+    def power_on(self) -> None:
+        for motor_id in (1, 2):
+            self.firmware.start_feedback(motor_id, 0)
+
+    def power_off(self, stop_reason: int = STOP_REASON_FEEDBACK_LOST) -> None:
+        # The firmware gives up only after the feedback has been silent for a while.
+        for motor_id in (1, 2):
+            self.firmware.stop_feedback(motor_id)
+        self.release_all(FEEDBACK_SILENCE_S)
+        self.firmware.set_state(STATE_DISABLED, stop_reason)
+
+    def unplug_and_replug(self) -> None:
+        self.firmware.disconnect()
+        self.release_all(0.3)
+        self.firmware.reconnect()
+
+    def wait_for_enable_count(self, expected: int, timeout_s: float = 3.0) -> None:
+        deadline = time.monotonic() + timeout_s
+        while self.firmware.enable_count < expected and time.monotonic() < deadline:
+            self.release_all(0.02)
+
+    def test_reenables_when_the_feedback_returns(self):
+        self.enable_by_pad()
+        self.power_off()
+        self.release_all(1.5)
+        self.assertEqual(self.firmware.enable_count, 1)  # No ENABLE while the power is away.
+        self.power_on()
+        self.release_all(0.6)
+        self.assertEqual(self.firmware.enable_count, 2)
+        self.assertEqual(self.firmware.state, STATE_ACTIVE)
+        self.assertEqual(self.node._power_loss_reenable_count, 1)
+        self.assertIn("power_loss_reenables=1", self.node._describe_state())
+
+    def test_reenables_without_a_neutral_pad(self):
+        self.enable_by_pad()
+        self.power_off()
+        self.release_all(0.3)
+        self.power_on()
+        self.press(0.6, [DEADMAN_BUTTON], axes={STICK_Y_AXIS: 1.0})
+        self.assertEqual(self.firmware.state, STATE_ACTIVE)
+        self.assertEqual(self.firmware.enable_count, 2)
+
+    def test_starts_from_zero_and_drops_commands_sent_while_stopped(self):
+        self.enable_by_pad()
+        self.spin_for(0.3, forward_twist())
+        self.power_off()
+        self.firmware.velocities.clear()
+        self.spin_for(0.3, forward_twist())
+        self.power_on()
+        deadline = time.monotonic() + 3.0
+        while not self.firmware.velocities and time.monotonic() < deadline:
+            self.spin_for(0.02, forward_twist())
+        self.assertEqual(self.firmware.state, STATE_ACTIVE)
+        self.assertLessEqual(abs(self.firmware.velocities[0][0]), 4)
+
+    def test_waits_for_both_motors(self):
+        self.enable_by_pad()
+        self.power_off()
+        self.firmware.start_feedback(1, 0)
+        self.release_all(1.5)
+        self.assertEqual(self.firmware.enable_count, 1)
+        self.firmware.start_feedback(2, 0)
+        self.release_all(0.6)
+        self.assertEqual(self.firmware.enable_count, 2)
+
+    def test_reenables_after_can_transmit_failure_and_mode_loss_when_the_motors_went_silent(self):
+        self.enable_by_pad()
+        for expected_enable_count, stop_reason in enumerate(
+                (STOP_REASON_CAN_TRANSMIT_FAILED, STOP_REASON_MODE_LOST), start=2):
+            with self.subTest(stop_reason):
+                self.power_off(stop_reason)
+                self.power_on()
+                self.wait_for_enable_count(expected_enable_count)
+                self.release_all(0.4)
+                self.assertEqual(self.firmware.enable_count, expected_enable_count)
+                self.assertEqual(self.firmware.state, STATE_ACTIVE)
+                self.release_all(1.0)  # Keep the next attempt a full retry period away.
+
+    def test_reenables_after_a_short_outage_that_stopped_the_firmware(self):
+        self.enable_by_pad()
+        for motor_id in (1, 2):
+            self.firmware.stop_feedback(motor_id)
+        self.release_all(0.12)  # Just over the firmware's 100 ms feedback timeout.
+        self.firmware.set_state(STATE_DISABLED, STOP_REASON_FEEDBACK_LOST)
+        self.power_on()
+        self.release_all(0.6)
+        self.assertEqual(self.firmware.enable_count, 2)
+        self.assertEqual(self.firmware.state, STATE_ACTIVE)
+
+    def test_a_stalled_node_does_not_see_an_outage(self):
+        self.enable_by_pad()
+        for stop_reason in (STOP_REASON_MODE_LOST, STOP_REASON_ARMING_TIMEOUT):
+            with self.subTest(stop_reason):
+                self.firmware.set_state(STATE_DISABLED, stop_reason)  # The motors keep reporting.
+                time.sleep(0.15)  # The executor does not run: the frames pile up in the port.
+                self.release_all(1.5)
+                self.assertEqual(self.firmware.enable_count, 1)
+                self.assertEqual(self.firmware.state, STATE_DISABLED)
+
+    def test_stop_with_live_motors_is_not_reenabled(self):
+        self.enable_by_pad()
+        for stop_reason in (STOP_REASON_CAN_TRANSMIT_FAILED, STOP_REASON_MODE_LOST,
+                            STOP_REASON_ARMING_TIMEOUT, STOP_REASON_FEEDBACK_LOST):
+            with self.subTest(stop_reason):
+                self.firmware.set_state(STATE_DISABLED, stop_reason)  # The feedback never stops.
+                self.release_all(1.5)
+                self.assertEqual(self.firmware.enable_count, 1)
+                self.assertEqual(self.firmware.state, STATE_DISABLED)
+
+    def test_motor_fault_stop_is_not_reenabled(self):
+        self.enable_by_pad()
+        self.power_off(STOP_REASON_MOTOR_FAULT)
+        self.power_on()
+        self.release_all(2.0)
+        self.assertEqual(self.firmware.enable_count, 1)
+        self.assertEqual(self.firmware.state, STATE_DISABLED)
+
+    def test_motor_that_reports_a_fault_is_not_reenabled(self):
+        self.enable_by_pad()
+        self.power_off()
+        self.firmware.start_feedback(1, 0)
+        self.firmware.start_feedback(2, 0, fault=MOTOR_FAULT_CODE)
+        self.release_all(2.0)
+        self.assertEqual(self.firmware.enable_count, 1)
+        self.firmware.start_feedback(2, 0)
+        self.release_all(0.6)
+        self.assertEqual(self.firmware.enable_count, 2)
+
+    def test_command_timeout_stop_is_not_reenabled(self):
+        self.enable_by_pad()
+        self.firmware.set_state(STATE_DISABLED, 2)
+        self.release_all(2.0)
+        self.assertEqual(self.firmware.enable_count, 1)
+
+    def test_back_button_before_the_power_loss_prevents_the_reenable(self):
+        self.enable_by_pad()
+        self.press(0.1, [BACK_BUTTON])
+        self.release_all(0.4)
+        self.power_off()
+        self.power_on()
+        self.release_all(2.0)
+        self.assertEqual(self.firmware.enable_count, 1)
+        self.assertEqual(self.firmware.state, STATE_DISABLED)
+
+    def test_back_button_after_the_power_loss_prevents_the_reenable(self):
+        self.enable_by_pad()
+        self.power_off()
+        self.release_all(0.3)
+        self.press(0.1, [BACK_BUTTON])
+        self.release_all(0.1)
+        self.power_on()
+        self.release_all(2.0)
+        self.assertEqual(self.firmware.enable_count, 1)
+
+    def test_disable_service_prevents_the_reenable(self):
+        self.enable_by_pad()
+        self.assertTrue(self.call_enable(False).success)
+        self.power_off()
+        self.power_on()
+        self.release_all(2.0)
+        self.assertEqual(self.firmware.enable_count, 1)
+
+    def test_never_enabled_node_does_not_enable_a_stopped_firmware(self):
+        self.firmware.set_state(STATE_DISABLED, STOP_REASON_FEEDBACK_LOST)
+        self.release_all(2.0)
+        self.assertEqual(self.firmware.enable_count, 0)
+
+    def test_enable_by_a_person_after_the_stop_brings_the_reenable_back(self):
+        self.enable_by_pad()
+        self.press(0.1, [BACK_BUTTON])
+        self.release_all(0.4)
+        self.enable_by_pad()
+        self.power_off()
+        self.power_on()
+        self.release_all(0.6)
+        self.assertEqual(self.firmware.enable_count, 3)
+        self.assertEqual(self.firmware.state, STATE_ACTIVE)
+
+    def test_parameter_off_keeps_the_motors_stopped(self):
+        self.set_parameter("auto_reenable_after_power_loss", False)
+        self.enable_by_pad()
+        self.power_off()
+        self.power_on()
+        self.release_all(2.0)
+        self.assertEqual(self.firmware.enable_count, 1)
+        self.assertEqual(self.firmware.state, STATE_DISABLED)
+
+    def test_turning_the_parameter_on_forgets_an_old_enable(self):
+        self.set_parameter("auto_reenable_after_power_loss", False)
+        self.enable_by_pad()
+        self.power_off()
+        self.power_on()
+        self.release_all(0.5)
+        self.assertEqual(self.firmware.enable_count, 1)
+        self.set_parameter("auto_reenable_after_power_loss", True)
+        self.release_all(1.0)
+        self.assertEqual(self.firmware.enable_count, 1)
+        self.assertEqual(self.firmware.state, STATE_DISABLED)
+        self.enable_by_pad()  # A person's enable counts again.
+        self.power_off()
+        self.power_on()
+        self.release_all(0.6)
+        self.assertEqual(self.firmware.enable_count, 3)
+
+    def test_rejects_a_non_bool_parameter(self):
+        results = self.node.set_parameters(
+            [Parameter("auto_reenable_after_power_loss", value=1)])
+        self.assertFalse(results[0].successful)
+
+    def test_attempts_are_at_least_one_period_apart(self):
+        self.enable_by_pad()
+        for _ in range(12):  # The supply flickers again and again.
+            self.power_off(STOP_REASON_CAN_TRANSMIT_FAILED)
+            self.power_on()
+            self.release_all(0.1)
+        times = self.firmware.enable_times[1:]  # The first ENABLE is the person's.
+        self.assertGreaterEqual(len(times), 3)
+        gaps = [later - earlier for earlier, later in zip(times, times[1:])]
+        self.assertGreaterEqual(min(gaps), POWER_LOSS_RETRY_PERIOD_S - RETRY_PERIOD_MARGIN_S)
+
+    def test_retries_when_the_power_drops_again_during_arming(self):
+        self.enable_by_pad()
+        self.power_off()
+        self.firmware.arming_failures_remaining = 1  # The first attempt does not get to ACTIVE.
+        self.power_on()
+        self.wait_for_enable_count(2)
+        self.power_off(STOP_REASON_ARMING_TIMEOUT)  # The supply fell away while arming.
+        self.power_on()
+        self.wait_for_enable_count(3, timeout_s=4.0)
+        self.release_all(0.4)
+        self.assertEqual(self.firmware.enable_count, 3)
+        self.assertEqual(self.firmware.state, STATE_ACTIVE)
+        self.assertEqual(self.node._power_loss_reenable_count, 1)
+
+    def test_arming_timeout_with_live_motors_is_not_retried(self):
+        self.enable_by_pad()
+        self.power_off()
+        self.firmware.arming_failures_remaining = 5  # The motors never enter velocity mode.
+        self.power_on()
+        self.release_all(4.0)
+        self.assertEqual(self.firmware.enable_count, 2)  # One attempt, no loop.
+        self.assertEqual(self.firmware.state, STATE_DISABLED)
+
+    def test_gives_up_after_attempts_that_never_reach_active(self):
+        with mock.patch.object(diff_drive_node, "POWER_LOSS_MAX_FAILED_ATTEMPTS", 2):
+            self.enable_by_pad()
+            self.power_off()
+            self.firmware.arming_failures_remaining = 5
+            for expected_enable_count in (2, 3):
+                self.power_on()
+                self.wait_for_enable_count(expected_enable_count, timeout_s=3.0)
+                self.power_off(STOP_REASON_ARMING_TIMEOUT)
+            self.power_on()
+            self.release_all(3.0)
+            self.assertEqual(self.firmware.enable_count, 3)
+            self.assertFalse(self.node._is_enable_intended)
+            self.assertEqual(self.firmware.state, STATE_DISABLED)
+
+    def test_back_during_an_automatic_arming_wins(self):
+        self.enable_by_pad()
+        self.power_off()
+        self.power_on()
+        self.wait_for_enable_count(2)
+        self.press(0.1, [BACK_BUTTON])
+        self.release_all(0.5)
+        self.power_off()
+        self.power_on()
+        self.release_all(2.0)
+        self.assertEqual(self.firmware.enable_count, 2)
+        self.assertEqual(self.firmware.state, STATE_DISABLED)
+
+    def test_disable_service_during_an_automatic_arming_wins(self):
+        self.enable_by_pad()
+        self.power_off()
+        self.power_on()
+        self.wait_for_enable_count(2)
+        self.assertTrue(self.call_enable(False).success)
+        self.power_off()
+        self.power_on()
+        self.release_all(2.0)
+        self.assertEqual(self.firmware.enable_count, 2)
+        self.assertEqual(self.firmware.state, STATE_DISABLED)
+
+    def test_failed_reconnect_arming_does_not_hand_over_to_the_power_loss_path(self):
+        self.enable_by_pad()
+        self.firmware.arming_failures_remaining = 1
+        self.unplug_and_replug()
+        self.power_on()
+        self.wait_for_enable_count(2, timeout_s=4.0)  # The reconnect path, after the neutral check.
+        self.release_all(2.0)  # The arming times out and the reconnect path gives up.
+        self.power_off(STOP_REASON_ARMING_TIMEOUT)
+        self.power_on()
+        self.release_all(3.0)
+        self.assertEqual(self.firmware.enable_count, 2)
+        self.assertFalse(self.node._is_enable_intended)
+        self.assertEqual(self.firmware.state, STATE_DISABLED)
+
+    def test_enable_that_failed_for_lack_of_power_does_not_start_when_the_power_returns(self):
+        self.power_off()
+        self.firmware.arming_failures_remaining = 1
+        self.release_all()
+        self.press(0.1, [START_BUTTON])
+        self.release_all(2.5)
+        self.assertEqual(self.firmware.enable_count, 1)
+        self.power_on()
+        self.release_all(2.0)
+        self.assertEqual(self.firmware.enable_count, 1)  # Nobody's enable reached ACTIVE.
+        self.assertEqual(self.firmware.state, STATE_DISABLED)
+
+    def test_service_enable_that_failed_does_not_start_when_the_power_returns(self):
+        self.power_off()
+        self.firmware.arming_failures_remaining = 1
+        self.assertFalse(self.call_enable(True).success)
+        self.release_all(1.0)
+        self.power_on()
+        self.release_all(2.0)
+        self.assertEqual(self.firmware.enable_count, 1)
+        self.assertEqual(self.firmware.state, STATE_DISABLED)
+
+    def test_repeated_power_loss_is_recovered_every_time(self):
+        self.enable_by_pad()
+        for expected_enable_count in range(2, 5):
+            with self.subTest(expected_enable_count):
+                self.power_off()
+                self.release_all(0.3)
+                self.power_on()
+                self.wait_for_enable_count(expected_enable_count)
+                self.release_all(0.4)
+                self.assertEqual(self.firmware.state, STATE_ACTIVE)
+                self.assertEqual(self.firmware.enable_count, expected_enable_count)
+        self.assertEqual(self.node._power_loss_reenable_count, 3)
 
 
 METERS_PER_REVOLUTION = 2.0 * math.pi * 0.0935
