@@ -83,6 +83,11 @@ POWER_LOSS_STOP_REASONS = frozenset({
     STOP_REASON_MODE_LOST,
 })
 POWER_LOSS_RETRY_PERIOD_S = 1.0  # At most one ENABLE attempt per this period.
+# A real 24 V loss silences both motors. A stop whose motors never went silent has a cause on the
+# motor side (mode not entered, ...) and is not undone: ENABLE would only repeat it.
+POWER_LOSS_OUTAGE_S = 0.2
+POWER_LOSS_MAX_FAILED_ATTEMPTS = 10  # Attempts in a row that never reached ACTIVE.
+LOG_THROTTLE_S = 5.0
 POWER_LOSS_ARMING_SOURCE = "automatic re-enable after power loss"
 # Connection states, named as in the design of Issue #6. RECONNECTING and WAITING_STATUS have
 # no usable board; WAITING_NEUTRAL and ARMING are the automatic re-enable after a reconnect
@@ -245,7 +250,10 @@ class DiffDriveNode(Node):
         self._power_loss_attempt_count = 0
         self._power_loss_stop_reason = 0  # The reason the current attempt is undoing.
         self._next_power_loss_attempt_at = 0.0
-        self._is_enable_intended = False  # A person enabled the motors and has not disabled them.
+        # The motors were ACTIVE and nobody disabled them (a failed enable does not count).
+        self._is_enable_intended = False
+        self._is_feedback_outage_seen = False  # Both motors went silent since the last ENABLE.
+        self._power_loss_failed_attempts = 0
         self._lost_at = 0.0
         self._next_reconnect_at = 0.0
         self._status_deadline = 0.0
@@ -349,8 +357,12 @@ class DiffDriveNode(Node):
         self._command_timeout_s = overrides.get("command_timeout_s", self._command_timeout_s)
         self._auto_reenable_wait_s = overrides.get("auto_reenable_wait_s",
                                                    self._auto_reenable_wait_s)
-        self._is_power_loss_reenable_enabled = overrides.get(
-            "auto_reenable_after_power_loss", self._is_power_loss_reenable_enabled)
+        is_reenable_enabled = overrides.get("auto_reenable_after_power_loss",
+                                            self._is_power_loss_reenable_enabled)
+        if is_reenable_enabled and not self._is_power_loss_reenable_enabled:
+            # An old enable must not start the robot from a remote `ros2 param set`.
+            self._is_enable_intended = False
+        self._is_power_loss_reenable_enabled = is_reenable_enabled
         self._odometry.is_tf_enabled = overrides.get("publish_tf", self._odometry.is_tf_enabled)
         return SetParametersResult(successful=True)
 
@@ -488,7 +500,7 @@ class DiffDriveNode(Node):
         return is_active
 
     def _begin_arming(self, source: str) -> None:
-        self._is_enable_intended = True
+        self._is_feedback_outage_seen = False
         self._arming_source = source
         self._disable_requested_at = None
         self._output = WheelTargets()
@@ -515,13 +527,17 @@ class DiffDriveNode(Node):
             self._arming_deadline = None
             self._connection = CONNECTED
             self._was_enabled = False
+            # Same as an abandoned wait: the power-loss path has no pad check and must not
+            # take over from a failed reconnect re-enable.
+            self._is_enable_intended = False
             self.get_logger().error(f"auto re-enable failed: {self._describe_state()}")
         elif now > self._arming_deadline:
             self._arming_deadline = None
             self.get_logger().warn(
                 f"enable by {self._arming_source} failed: "
                 f"state={STATE_NAMES.get(self._bridge.state, 'unknown')} "
-                f"stop_reason={STOP_REASONS.get(self._bridge.stop_reason, 'unknown')}")
+                f"stop_reason={STOP_REASONS.get(self._bridge.stop_reason, 'unknown')}",
+                throttle_duration_sec=LOG_THROTTLE_S)
 
     def _handle_lost_board(self, error: OSError) -> None:
         # USB unplugged or the board reset. If it is still powered, the firmware's command
@@ -658,6 +674,24 @@ class DiffDriveNode(Node):
         return (bridge is not None and bridge.state == STATE_DISABLED
                 and bridge.stop_reason in POWER_LOSS_STOP_REASONS)
 
+    def _feedback_silence_s(self, now: float) -> float:
+        """Seconds since either motor last reported; infinite if neither ever did."""
+        received_times = [received_at for motor_id, (_, received_at)
+                          in self._telemetry.feedbacks.items() if motor_id in MOTOR_IDS]
+        return now - max(received_times) if received_times else float("inf")
+
+    def _track_enable_intent(self, now: float) -> None:
+        if self._disable_requested_at is None and self._bridge.state == STATE_ACTIVE:
+            self._is_enable_intended = True
+            self._power_loss_failed_attempts = 0
+        if not self._is_enable_intended:
+            return
+        silence_s = self._feedback_silence_s(now)
+        if silence_s >= POWER_LOSS_OUTAGE_S:
+            self._is_feedback_outage_seen = True
+        elif self._bridge.state == STATE_ACTIVE and silence_s < FEEDBACK_STALE_S:
+            self._is_feedback_outage_seen = False  # Running on live feedback: nothing pending.
+
     def _are_both_motors_reporting(self, now: float) -> bool:
         # Fresh feedback of both motors with no fault: the power is back. A motor that reports
         # a fault is never switched on, and the firmware would refuse the ENABLE anyway.
@@ -673,6 +707,7 @@ class DiffDriveNode(Node):
     def _is_power_loss_reenable_due(self, now: float) -> bool:
         bridge = self._bridge
         if not (self._is_power_loss_reenable_enabled and self._is_enable_intended
+                and self._is_feedback_outage_seen
                 and self._connection == CONNECTED and self._arming_deadline is None
                 and self._disable_requested_at is None
                 and now >= self._next_power_loss_attempt_at):
@@ -685,13 +720,22 @@ class DiffDriveNode(Node):
         if not self._is_power_loss_reenable_due(now):
             return
         reason = self._bridge.stop_reason
+        if self._power_loss_failed_attempts >= POWER_LOSS_MAX_FAILED_ATTEMPTS:
+            self._is_enable_intended = False
+            self.get_logger().error(
+                f"giving up the automatic re-enable after {self._power_loss_failed_attempts} "
+                f"attempts that never reached ACTIVE (stop_reason={STOP_REASONS.get(reason, reason)}"
+                "); staying DISABLED until enabled by hand", throttle_duration_sec=LOG_THROTTLE_S)
+            return
+        self._power_loss_failed_attempts += 1
         self._next_power_loss_attempt_at = now + POWER_LOSS_RETRY_PERIOD_S
         self._power_loss_attempt_count += 1
         self._power_loss_stop_reason = reason
         self.get_logger().warn(
             f"firmware stopped with stop_reason={STOP_REASONS.get(reason, reason)} and both "
             "motors report again; enabling them again without checking the pad "
-            f"(attempt #{self._power_loss_attempt_count} since start)")
+            f"(attempt #{self._power_loss_attempt_count} since start)",
+            throttle_duration_sec=LOG_THROTTLE_S)
         self._begin_arming(POWER_LOSS_ARMING_SOURCE)
 
     def _finish_power_loss_reenable(self) -> None:
@@ -722,6 +766,7 @@ class DiffDriveNode(Node):
             self._bridge.poll(0.0)
             self._check_disabling(now)
             self._check_arming(now)
+            self._track_enable_intent(now)
             self._advance_waiting_neutral(now)
             self._advance_power_loss_reenable(now)
             if self._bridge.state != STATE_ACTIVE or self._disable_requested_at is not None:
