@@ -36,5 +36,12 @@ diff_drive_node:
     # (20 Hz in compose): with 0, no Joy arrives while idle and it always gives up.
     auto_reenable_wait_s: 10.0
 
+    # When the firmware stops itself (feedback lost, CAN transmit failed, arming timeout, motor
+    # left velocity mode) and both motors report again, enable them again. No pad condition:
+    # releasing the emergency stop puts torque on and the robot moves if /cmd_vel has a command
+    # (user decision of Issue #44). Never after a motor fault or a disable by Back / ~/enable false.
+    # One attempt per second at most. Can change at runtime.
+    auto_reenable_after_power_loss: true
+
     # Publish TF odom -> base_footprint next to /wheel/odom. Can change at runtime.
     publish_tf: true
