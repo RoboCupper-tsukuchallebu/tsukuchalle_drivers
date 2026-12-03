@@ -20,7 +20,7 @@ namespace tsukuchalle_velodyne
 
 // Defaults of the node parameters min_range / max_range. min_range 0.4 m: decided by the owner on
 // 2026-12-03 (tsukuchalle_drivers Issue #46); 0.1 m showed the robot body all around.
-inline constexpr double DEFAULT_MIN_RANGE_METERS = 0.9;
+inline constexpr double DEFAULT_MIN_RANGE_METERS = 0.4;
 inline constexpr double DEFAULT_MAX_RANGE_METERS = 130.0;
 
 struct ConversionResult final
