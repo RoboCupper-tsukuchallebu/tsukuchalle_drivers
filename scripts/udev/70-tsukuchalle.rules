@@ -1,4 +1,4 @@
-# つくちゃれ部ロボットのシリアル機器（2026-11-06）。by-id と同じくシリアル番号で 1 台ずつ指定する。
+# つくちゃれ部ロボットのシリアル機器（2026-11-06）。by-id と同じくシリアル番号で 1 台ずつ指定する（Hokuyo だけ例外。下を参照）。
 # ModemManager に触らせない（挿した直後の ttyACM に AT コマンドを送られないように）。
 
 # RP2350-CAN（DDT モーターの CAN ブリッジ）
@@ -7,3 +7,8 @@ SUBSYSTEM=="tty", ENV{ID_VENDOR_ID}=="2e8a", ENV{ID_MODEL_ID}=="0009", ENV{ID_SE
 # DATAGNSS MA-10P（CH342）: if00 が NMEA（Serial-A、230400 bps）、if02 は受信機内 ESP32 の情報
 SUBSYSTEM=="tty", ENV{ID_VENDOR_ID}=="1a86", ENV{ID_MODEL_ID}=="55d2", ENV{ID_SERIAL_SHORT}=="5AEC048232", ENV{ID_USB_INTERFACE_NUM}=="00", SYMLINK+="ma10p_nmea", GROUP="dialout", MODE="0660", ENV{ID_MM_DEVICE_IGNORE}="1"
 SUBSYSTEM=="tty", ENV{ID_VENDOR_ID}=="1a86", ENV{ID_MODEL_ID}=="55d2", ENV{ID_SERIAL_SHORT}=="5AEC048232", ENV{ID_USB_INTERFACE_NUM}=="02", SYMLINK+="ma10p_info", GROUP="dialout", MODE="0660", ENV{ID_MM_DEVICE_IGNORE}="1"
+
+# Hokuyo UTM-30LX（USB の 2D LiDAR。cdc_acm の ttyACM として見える。X13 には別の ttyACM（Raspberry Pi Pico）もあるので番号には頼らない）
+# idVendor 15d1（Hokuyo）だけで指定している。idProduct と ID_SERIAL_SHORT は実機で確かめていないので入れていない（確かめ方は README）。
+# そのため Hokuyo の USB 機器を 2 台つなぐと /dev/hokuyo はどちらか一方になる。
+SUBSYSTEM=="tty", ENV{ID_VENDOR_ID}=="15d1", SYMLINK+="hokuyo", GROUP="dialout", MODE="0660", ENV{ID_MM_DEVICE_IGNORE}="1"

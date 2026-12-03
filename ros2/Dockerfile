@@ -27,6 +27,7 @@ RUN apt-get update \
         ros-jazzy-teleop-twist-joy \
         ros-jazzy-teleop-twist-keyboard \
         ros-jazzy-twist-mux \
+        ros-jazzy-urg-node \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /ws

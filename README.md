@@ -242,7 +242,7 @@ docker compose run --rm teleop-keyboard
 
 ### udev ルール（シリアル機器の symlink）
 
-`scripts/udev/70-tsukuchalle.rules` が、RP2350-CAN を `/dev/ddt_board`、DATAGNSS MA-10P を `/dev/ma10p_nmea`（if00）・`/dev/ma10p_info`（if02）にし、`dialout` 0660 と ModemManager 除外（`ID_MM_DEVICE_IGNORE=1`）を付けます。シリアル番号で 1 台ずつ指定しています。
+`scripts/udev/70-tsukuchalle.rules` が、RP2350-CAN を `/dev/ddt_board`、DATAGNSS MA-10P を `/dev/ma10p_nmea`（if00）・`/dev/ma10p_info`（if02）、Hokuyo UTM-30LX を `/dev/hokuyo` にし、`dialout` 0660 と ModemManager 除外（`ID_MM_DEVICE_IGNORE=1`）を付けます。基板と受信機はシリアル番号で 1 台ずつ指定しています。Hokuyo だけは USB の idVendor（`15d1`）で指定していて、シリアル番号と idProduct は入れていません（実機で確かめていないため。下の「Hokuyo UTM-30LX」）。
 
 - 設置: deploy の後、ロボット PC で `sudo bash ~/ddt-can-bridge/udev/install.sh`。`udevadm verify` の後に設置済みとの `diff -u` を表示します。同一なら `already installed` で何もせず終了します。差分があれば設置して reload し、tty だけに change を飛ばします（`joy` の input や USB LAN の net には影響しません）。deploy は sudo をしません。
 - 基板・受信機を替えたとき: `udevadm info -q property -n /dev/ttyACM0 | grep -E 'ID_VENDOR_ID|ID_MODEL_ID|ID_SERIAL_SHORT|ID_USB_INTERFACE_NUM'` で値を取り、`70-tsukuchalle.rules` を直して PR（CI の `udevadm verify` が通ること）、deploy、`install.sh` の順です。
@@ -281,6 +281,45 @@ docker run --rm --network host --ipc host --pid host --user "$(id -u):$(id -g)" 
 - 出力は `/velodyne_points`（`sensor_msgs/PointCloud2`、10 Hz、organized で width 32（列 = ring）× height 2172、`is_dense: false`、1 フレーム約 1.5 MB）。範囲外・返りなしの点は x,y,z,intensity が NaN なので、使う側は非有限点を捨てます。副産物として `/velodyne_packets`（約 2.2 MB/s）と `/diagnostics` も出ます。
 - best-effort（SensorDataQoS）でも欠けません（[#19](https://github.com/RoboCupper-tsukuchallebu/tsukuchalle_drivers/issues/19)。原因は下の「ROS 2 の通信範囲」）。CI は best-effort 20/20 を確かめています。
 - Foxglove の注意: 生の `/velodyne_points`（約 15 MB/s）を Wi-Fi 越しの Foxglove で購読すると foxglove_bridge の送信バッファが埋まり、他のトピックも落ちます。Foxglove では `tsukuchalle_pointcloud` の間引きトピック（別 Issue）を見てください。それまでは 3D パネルで `/velodyne_points` を購読せず、一覧に出る `/velodyne_packets` も購読しません。
+
+### Hokuyo UTM-30LX（2D LiDAR）
+
+車体の前の下のほうに付けた Hokuyo UTM-30LX（USB 接続）を `/scan`（`sensor_msgs/LaserScan`、`frame_id` は `hokuyo_link`）にします。**用途は障害物の判定だけで、位置推定には使いません。** ドライバは apt の `ros-jazzy-urg-node`（ros-drivers 製、BSD。`urg_node_driver`）で、`drive` と同じ `ddt` のイメージ（`ddt-can-bridge-ros2`）に入れています（ユーザー決定 2026-12-02。経緯は [#42](https://github.com/RoboCupper-tsukuchallebu/tsukuchalle_drivers/issues/42)）。送るには `scripts/deploy.sh <ロボットのSSH先> ddt`（または `all`）です。
+
+| 項目 | 内容 |
+|---|---|
+| サービス | `hokuyo`（`profiles: [hokuyo]`、`restart: on-failure`。`drive` と同じく `/dev` を丸ごと見て、`dialout` の GID を足す） |
+| 出すもの | `/scan`（`sensor_msgs/LaserScan`、`frame_id: hokuyo_link`、UTM-30LX は約 40 Hz） |
+| 設定 | `config/hokuyo.yaml`（`serial_port: /dev/hokuyo`、`laser_frame_id`、`angle_min` / `angle_max`）。コンテナの `/config/hokuyo.yaml` に read-only でマウント |
+| デバイス | `/dev/hokuyo`（udev ルール。`ttyACM` の番号には頼らない） |
+
+つなぎ方と起動（ロボット PC の `~/ddt-can-bridge/`）:
+
+```sh
+sudo bash ~/ddt-can-bridge/udev/install.sh                      # 初回と、ルールを変えたあと。UTM-30LX を挿してから
+ls -l /dev/hokuyo                                                # ttyACM* への symlink（root:dialout 0660）
+udevadm info -q property -n /dev/hokuyo | grep -E 'ID_VENDOR_ID|ID_MODEL_ID|ID_SERIAL_SHORT'   # 15d1 のはず。ID_MODEL_ID は実機の値を控える
+docker compose --profile hokuyo up -d hokuyo                     # .env の DDT_SERIAL_DEVICE は、ここでも必要（compose が全体を評価する）
+docker compose logs hokuyo                                       # Connected to a serial device ... が出る
+```
+
+確かめ方（Velodyne と同じ tools イメージ。ホストのログインユーザーの uid で起動する）:
+
+```sh
+docker run --rm --network host --ipc host --pid host --user "$(id -u):$(id -g)" -e TSUKUCHALLE_UID="$(id -u)" \
+  tsukuchalle-ros-tools ros2 topic hz /scan                       # 40 Hz 前後
+docker run --rm --network host --ipc host --pid host --user "$(id -u):$(id -g)" -e TSUKUCHALLE_UID="$(id -u)" \
+  tsukuchalle-ros-tools ros2 topic echo --once --field header.frame_id /scan   # hokuyo_link
+```
+
+- UTM-30LX は USB から給電されません（USB は通信だけ）。別に電源をつなぎます（定格は Hokuyo の仕様書で確かめてください）。
+- **車体に当たる角度を切る**: `config/hokuyo.yaml` の `angle_min` / `angle_max`（rad。センサーの正面が 0、反時計回りが正。既定は全範囲の ±135°、つまり ±2.356194）を狭めます。例えば ±100° なら `-1.745329` と `1.745329` です。切った範囲は `/scan` の `angle_min` / `angle_max` に入り、`ranges` の長さも短くなるので、使う側は配列の長さでなく `angle_min` と `angle_increment` から角度を求めてください。どの角度が車体に当たるかは、取り付けてから `ros2 topic echo /scan` の `ranges`（近い値が続く範囲）で確かめます。角度は 0.25° 刻みで丸められます。反映は、`scripts/deploy.sh <ロボットのSSH先> ddt` で `config/` を送るか、ロボット PC のファイルを直したあと `docker compose --profile hokuyo up -d --force-recreate hokuyo` します（イメージの作り直しは要りません）。
+- フレームの名前のパラメータは `laser_frame_id` です（`frame_id` と書くと無視され、`laser` のままになります）。
+- センサーが無い・開けないとき: urg_node は**終了しません**。`Error connecting to Hokuyo: Could not open serial Hokuyo` を 0.5 秒ごとに ERROR で出し続け、センサーがつながると自分で接続します（起動後に USB を抜いたときも同じ再接続のはずですが、実機では未確認）。この間 `/scan` は出ません（トピックは見えるだけです）。使う側は `/scan` が途絶えたことを検知してください。**UTM-30LX の 12 V を切ったときも、USB 機器ごと消えるので同じ状態になります**（ロボットを使わない間にセンサーの電源だけ落とすときは、`docker compose stop hokuyo` も忘れずに）。ログは次のように抑えています。docker のログ（`docker compose logs hokuyo`）は `max-size: 10m`・`max-file: 3` でローテーションし（最大 30 MB）、ROS のファイルログ（`/tmp/ros_log`）は `--disable-external-lib-logs` で出しません。`/rosout` には残ります。つないでいないロボットでは起動しないでください（`restart: on-failure` はノードが落ちたときだけ効きます）。
+- `hokuyo` は `/dev` 丸ごとを見られます（`drive` と同じ。`devices:` は作成時に固定され、センサーの電源が切れている間はコンテナを作れないため。ttyACM の major は駆動系の基板と共通で、絞れません）。`config/hokuyo.yaml` の `serial_port` を `/dev/ddt_board` などに書き間違えると、駆動系の基板に SCIP コマンドを送ってしまいます。`/dev/hokuyo` 以外にしないでください。
+- `profiles: [hokuyo]` なので、`--profile hokuyo` を付けない `docker compose up -d` では起動しません。**`down` も `--profile hokuyo` を付けないと、このコンテナが残ります。**
+- 2 台目の Hokuyo の USB 機器をつなぐと、`/dev/hokuyo` はどちらか一方になります（udev ルールがベンダーIDだけのため）。
+- `hokuyo_link` の TF（取り付け位置と向き）は、このリポジトリでは出しません（tsukuchalle_description の静的 TF。同リポジトリの PR #16 でマージ済み）。
 
 ### ロボット PC の電池（`host_monitor`）
 

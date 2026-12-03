@@ -45,4 +45,4 @@ else
     udevadm trigger --subsystem-match=tty --action=change
     udevadm settle --timeout=10
 fi
-ls -l /dev/ddt_board /dev/ma10p_nmea /dev/ma10p_info || true
+ls -l /dev/ddt_board /dev/ma10p_nmea /dev/ma10p_info /dev/hokuyo || true

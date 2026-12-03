@@ -73,6 +73,12 @@ Drive (wheels lifted):
   docker compose exec drive /ws/ros2/docker-entrypoint.sh ros2 service call /diff_drive_node/enable std_srvs/srv/SetBool "{data: true}"
 MESSAGE
 fi
+if [[ " ${imageSelections[*]} " == *" ddt "* ]]; then
+    cat <<'MESSAGE'
+Hokuyo UTM-30LX (urg_node is in the ddt image; plug the sensor in after install.sh, see README):
+  docker compose --profile hokuyo up -d hokuyo
+MESSAGE
+fi
 if [[ " ${imageSelections[*]} " == *" velodyne "* ]]; then
     cat <<'MESSAGE'
 Velodyne (DDT_SERIAL_DEVICE is still needed in .env or the environment):
