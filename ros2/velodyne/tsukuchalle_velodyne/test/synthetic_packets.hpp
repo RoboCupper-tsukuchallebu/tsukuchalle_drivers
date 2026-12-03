@@ -109,11 +109,11 @@ inline velodyne_msgs::msg::VelodyneScan makeUniformScan(
   return scan;
 }
 
-// Fixed-seed mix: 30 % no return, 10 % under 0.9 m, 55 % in range, 5 % over 130 m; intensity 0..255.
+// Fixed-seed mix: 30 % no return, 10 % under 0.4 m (DEFAULT_MIN_RANGE_METERS), 55 % in range, 5 % over 130 m; intensity 0..255.
 inline velodyne_msgs::msg::VelodyneScan makeRandomScan(
   const int packet_count, const std::uint32_t seed)
 {
-  constexpr std::uint16_t LAST_RAW_UNDER_MIN_RANGE = 449;    // 0.898 m
+  constexpr std::uint16_t LAST_RAW_UNDER_MIN_RANGE = 199;    // 0.398 m (raw 200 = 0.4 m is skipped)
   constexpr std::uint16_t FIRST_RAW_OVER_MAX_RANGE = 65100;  // 130.2 m
   constexpr std::uint16_t LAST_RAW_IN_RANGE = 60000;         // 120 m
   std::mt19937 generator(seed);

@@ -18,8 +18,6 @@ namespace tsukuchalle_velodyne
 namespace
 {
 
-constexpr double DEFAULT_MIN_RANGE_METERS = 0.9;
-constexpr double DEFAULT_MAX_RANGE_METERS = 130.0;
 constexpr int WARNING_INTERVAL_MILLISECONDS = 60000;
 constexpr std::size_t QUEUE_DEPTH = 10;
 

@@ -26,7 +26,7 @@ TEST(BenchmarkConverter, convertsOneRevolutionQuickly)
   const Hdl32eConverter converter(
     Hdl32eCalibration::loadFromYamlFile(
       std::string(TSUKUCHALLE_VELODYNE_CONFIG_DIRECTORY) + "/32db.yaml"),
-    0.9, 130.0);
+    DEFAULT_MIN_RANGE_METERS, DEFAULT_MAX_RANGE_METERS);
   const auto scan = test::makeRandomScan(test::PACKETS_PER_REVOLUTION, RANDOM_SEED);
   for (int iteration = 0; iteration < WARMUP_ITERATIONS; ++iteration) {
     ASSERT_EQ(converter.convert(scan).cloud->height, 2172U);

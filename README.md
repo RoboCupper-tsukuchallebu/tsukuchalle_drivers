@@ -279,6 +279,9 @@ docker run --rm --network host --ipc host --pid host --user "$(id -u):$(id -g)" 
 - センサーの IP を変えたら、`compose.yaml` の `velodyne-driver` の `device_ip` を直します（送信元が違うパケットは黙って捨てられます。`.env` の変数にはしていません）。
 - センサーが無い・LAN が抜けているときは、`velodyne_driver_node` が `Velodyne poll() timeout` を WARN で出し続けますが終了せず、復旧は自動です。`velodyne_pointcloud_node` は入力が無いだけです。どちらも `restart: on-failure` です。
 - 出力は `/velodyne_points`（`sensor_msgs/PointCloud2`、10 Hz、organized で width 32（列 = ring）× height 2172、`is_dense: false`、1 フレーム約 1.5 MB）。範囲外・返りなしの点は x,y,z,intensity が NaN なので、使う側は非有限点を捨てます。副産物として `/velodyne_packets`（約 2.2 MB/s）と `/diagnostics` も出ます。
+- 距離の範囲: `velodyne_pointcloud_node` の `min_range` の既定値は **0.4 m**、`max_range` は 130 m です（[#46](https://github.com/RoboCupper-tsukuchallebu/tsukuchalle_drivers/issues/46)。2026-12-03 にユーザーが 0.9 m から下げると決めた）。範囲は両端を含み、外れた点は NaN になります。`compose.yaml` の `velodyne-transform` はどちらも渡していないので、実機では既定値がそのまま使われます。変えるときは `command` に `-p min_range:=0.5` のように足します。
+  - 2026-12-03 の実機の実測: 0.1 m では車体が全周に点として出て、停止域が埋まったままになりました。0.5 m・0.4 m では停止域は空きました。ただし左側の塊（y +0.4〜0.6 m、z 0.4〜0.77 m）は残り、環境か車体かはまだ分かっていません。
+  - lightweight-nav-stack の README と `lightnav_obstacle_monitor` の README は、まだ「ドライバの min_range は 0.9 m」を前提に死角を計算しています（水平約 0.61 m 以内の地面の点が無い、など）。直すのは向こうのリポジトリで、このリポジトリでは扱いません。
 - best-effort（SensorDataQoS）でも欠けません（[#19](https://github.com/RoboCupper-tsukuchallebu/tsukuchalle_drivers/issues/19)。原因は下の「ROS 2 の通信範囲」）。CI は best-effort 20/20 を確かめています。
 - Foxglove の注意: 生の `/velodyne_points`（約 15 MB/s）を Wi-Fi 越しの Foxglove で購読すると foxglove_bridge の送信バッファが埋まり、他のトピックも落ちます。Foxglove では `tsukuchalle_pointcloud` の間引きトピック（別 Issue）を見てください。それまでは 3D パネルで `/velodyne_points` を購読せず、一覧に出る `/velodyne_packets` も購読しません。
 
