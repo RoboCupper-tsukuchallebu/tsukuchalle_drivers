@@ -24,8 +24,8 @@ using test::makeRandomScan;
 using test::makeUniformScan;
 using test::readCell;
 
-constexpr double DEFAULT_MIN_RANGE = 0.9;
-constexpr double DEFAULT_MAX_RANGE = 130.0;
+constexpr double DEFAULT_MIN_RANGE = DEFAULT_MIN_RANGE_METERS;
+constexpr double DEFAULT_MAX_RANGE = DEFAULT_MAX_RANGE_METERS;
 constexpr std::size_t EXPECTED_WIDTH = 32;
 constexpr std::size_t EXPECTED_POINT_STEP = 22;
 constexpr float DISTANCE_TOLERANCE_METERS = 1e-3f;
@@ -210,7 +210,7 @@ TEST(Hdl32eConverter, noReturnGivesNanButKeepsRingAndTime)
 TEST(Hdl32eConverter, outOfRangeGivesNanButKeepsRingAndTime)
 {
   auto scan = makeUniformScan(1, 5.0);
-  test::setLaser(scan.packets[0], 0, 0, 440, 50);    // 0.88 m
+  test::setLaser(scan.packets[0], 0, 0, 190, 50);    // 0.38 m
   test::setLaser(scan.packets[0], 0, 1, 65500, 50);  // 131 m
 
   const auto cloud = makeConverter().convert(scan).cloud;
@@ -225,12 +225,37 @@ TEST(Hdl32eConverter, outOfRangeGivesNanButKeepsRingAndTime)
   }
 }
 
+// Owner decision of 2026-12-03 (Issue #46): the robot keeps points from 0.4 m.
+TEST(Hdl32eConverter, defaultMinRangeIsFortyCentimeters)
+{
+  EXPECT_DOUBLE_EQ(DEFAULT_MIN_RANGE_METERS, 0.4);
+  EXPECT_DOUBLE_EQ(DEFAULT_MAX_RANGE_METERS, 130.0);
+}
+
+TEST(Hdl32eConverter, defaultRangeKeepsPointsBetweenFortyAndNinetyCentimeters)
+{
+  auto scan = makeUniformScan(1, 5.0);
+  test::setLaser(scan.packets[0], 0, 0, 225, 50);  // 0.45 m
+  test::setLaser(scan.packets[0], 0, 1, 440, 50);  // 0.88 m
+  test::setLaser(scan.packets[0], 0, 2, 199, 50);  // 0.398 m
+
+  const auto cloud = makeConverter().convert(scan).cloud;
+  const auto ringOf = [](const int laser_index) {
+      return Hdl32eCalibration::loadFromYamlFile(STANDARD_CALIBRATION_PATH)
+             .laser_corrections()[laser_index].laser_ring;
+    };
+
+  EXPECT_TRUE(readCell(*cloud, 0, ringOf(0)).isFinite());
+  EXPECT_TRUE(readCell(*cloud, 0, ringOf(1)).isFinite());
+  EXPECT_TRUE(readCell(*cloud, 0, ringOf(2)).isAllNan());
+}
+
 TEST(Hdl32eConverter, rangeLimitsMoveTheBoundary)
 {
   const auto scan = makeUniformScan(1, 5.0);
 
   EXPECT_EQ(countFiniteCells(*makeConverter(5.5, 130.0).convert(scan).cloud), 0U);
-  EXPECT_EQ(countFiniteCells(*makeConverter(0.9, 4.5).convert(scan).cloud), 0U);
+  EXPECT_EQ(countFiniteCells(*makeConverter(DEFAULT_MIN_RANGE, 4.5).convert(scan).cloud), 0U);
   EXPECT_EQ(countFiniteCells(*makeConverter(4.5, 5.5).convert(scan).cloud), 12U * 32U);
 }
 
