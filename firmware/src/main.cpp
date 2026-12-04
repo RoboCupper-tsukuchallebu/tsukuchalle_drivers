@@ -24,6 +24,8 @@ constexpr int MAX_RECEIVE_PER_LOOP = 4;
 constexpr int MAX_PC_BYTES_PER_LOOP = 256;
 constexpr uint LED_PIN = 25;
 
+enum class TransmitOutcome { none, acknowledged, timedOut };
+
 // Velocity targets keep only the newest value, so a stale non-zero target can never
 // be sent late. Settings stay ordered, and a disable supersedes anything still queued.
 class CanTransmitQueue {
@@ -36,18 +38,21 @@ public:
         return hasRoom;
     }
 
-    // Returns true when a stuck frame had to be aborted (nothing acknowledged it).
-    [[nodiscard]] bool service(std::uint32_t nowMs) {
+    // Reports a frame that left the bus acknowledged, or a stuck frame that had to be aborted
+    // (nothing acknowledged it). A frame whose abort cleared TXREQ is not an acknowledgement.
+    [[nodiscard]] TransmitOutcome service(std::uint32_t nowMs) {
+        TransmitOutcome outcome = TransmitOutcome::none;
         if (isSending_) {
             if (!xl2515::isTransmitBusy()) {
+                outcome = isAborting_ ? TransmitOutcome::none : TransmitOutcome::acknowledged;
                 isSending_ = false;
                 isAborting_ = false;
             } else if (!isAborting_ && nowMs - sendStartMs_ >= CAN_TRANSMIT_TIMEOUT_MS) {
                 xl2515::abortTransmit();
                 isAborting_ = true;
-                return true;
+                return TransmitOutcome::timedOut;
             } else {
-                return false;
+                return TransmitOutcome::none;
             }
         }
         if (latestVelocity_) {
@@ -58,7 +63,7 @@ public:
             head_ = (head_ + 1) % frames_.size();
             --size_;
         }
-        return false;
+        return outcome;
     }
 
 private:
@@ -136,9 +141,19 @@ void reportResult(bridge::CommandResult result) {
     }
 }
 
+// Every failure is still reported to the PC; the controller decides whether to stop (Issue #48).
 void handleTransmitFailure(bridge::Controller& controller, std::uint32_t nowMs) {
     controller.onCanTransmitFailure(nowMs);
     sendError(ErrorCode::canTransmitTimeout);
+}
+
+void handleTransmitOutcome(TransmitOutcome outcome, bridge::Controller& controller,
+                           std::uint32_t nowMs) {
+    if (outcome == TransmitOutcome::acknowledged) {
+        controller.onCanTransmitSuccess();
+    } else if (outcome == TransmitOutcome::timedOut) {
+        handleTransmitFailure(controller, nowMs);
+    }
 }
 
 void enqueueOutput(const bridge::Output& output, bridge::Controller& controller,
@@ -243,9 +258,7 @@ int main() {
         pollPc(parser, controller, queue, nowMs);
         pollCan(controller, nowMs);
         enqueueOutput(controller.tick(nowMs), controller, queue, nowMs);
-        if (queue.service(nowMs)) {
-            handleTransmitFailure(controller, nowMs);
-        }
+        handleTransmitOutcome(queue.service(nowMs), controller, nowMs);
         if (nowMs - lastStatusMs >= STATUS_PERIOD_MS) {
             lastStatusMs = nowMs;
             sendStatus(controller);

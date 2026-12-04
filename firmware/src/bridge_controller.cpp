@@ -29,6 +29,9 @@ CommandResult Controller::enable(std::uint32_t nowMs, Output& output) {
     }
     firstRpm_ = 0;
     secondRpm_ = 0;
+    // Failures while DISABLED (motors without 24 V do not acknowledge) must not count against
+    // this ENABLE.
+    firstCanTransmitFailureMs_.reset();
     // Require fresh confirmation: a stale velocity-mode report must not arm the bridge.
     std::for_each(motors_.begin(), motors_.end(), [](MotorStatus& motor) { motor.mode = 0; });
     state_ = State::arming;
@@ -75,9 +78,20 @@ void Controller::onFeedback(const motor_protocol::Feedback& feedback, std::uint3
 }
 
 void Controller::onCanTransmitFailure(std::uint32_t nowMs) {
-    if (state_ == State::arming || state_ == State::active) {
+    if (!firstCanTransmitFailureMs_) {
+        firstCanTransmitFailureMs_ = nowMs;
+    }
+    if ((state_ == State::arming || state_ == State::active) &&
+        haveCanTransmitFailuresPersisted(nowMs)) {
         beginStopping(StopReason::canTransmitFailed, nowMs);
     }
+}
+
+void Controller::onCanTransmitSuccess() { firstCanTransmitFailureMs_.reset(); }
+
+bool Controller::haveCanTransmitFailuresPersisted(std::uint32_t nowMs) const {
+    return firstCanTransmitFailureMs_ &&
+           hasElapsed(nowMs, *firstCanTransmitFailureMs_, CAN_TRANSMIT_FAILURE_TOLERANCE_MS);
 }
 
 void Controller::enterDisabled(std::uint32_t nowMs, Output& output) {
@@ -105,7 +119,9 @@ Output Controller::tick(std::uint32_t nowMs) {
                 enterDisabled(nowMs, output);
                 return output;
             }
-            if (areAllMotorsInVelocityMode()) {
+            if (haveCanTransmitFailuresPersisted(nowMs)) {
+                beginStopping(StopReason::canTransmitFailed, nowMs);
+            } else if (areAllMotorsInVelocityMode()) {
                 state_ = State::active;
                 stateEnteredMs_ = nowMs;
                 lastCommandMs_ = nowMs;
@@ -129,7 +145,9 @@ Output Controller::tick(std::uint32_t nowMs) {
 }
 
 void Controller::tickActive(std::uint32_t nowMs) {
-    if (isAnyMotorFaulted()) {
+    if (haveCanTransmitFailuresPersisted(nowMs)) {
+        beginStopping(StopReason::canTransmitFailed, nowMs);
+    } else if (isAnyMotorFaulted()) {
         beginStopping(StopReason::motorFault, nowMs);
     } else if (isFeedbackLost(nowMs)) {
         beginStopping(StopReason::feedbackLost, nowMs);
