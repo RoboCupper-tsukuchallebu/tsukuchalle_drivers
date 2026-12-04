@@ -846,7 +846,8 @@ class PowerLossReenableTest(NodeTestBase):
         self.assertEqual(self.firmware.state, STATE_ACTIVE)
         self.assertEqual(self.firmware.enable_count, 2)
 
-    def test_starts_from_zero_and_drops_commands_sent_while_stopped(self):
+    def test_starts_from_zero_after_the_reenable(self):
+        # Issue #48 resumes a fresh command after the re-enable; it still starts from zero.
         self.enable_by_pad()
         self.spin_for(0.3, forward_twist())
         self.power_off()
@@ -913,7 +914,9 @@ class PowerLossReenableTest(NodeTestBase):
                 self.assertEqual(self.firmware.enable_count, 1)
                 self.assertEqual(self.firmware.state, STATE_DISABLED)
 
-    def test_motor_fault_stop_is_not_reenabled(self):
+    def test_motor_fault_stop_is_not_undone_by_the_power_loss_path(self):
+        # The motor fault path (Issue #48, test_fault_reenable_integration) is off here.
+        self.set_parameter("auto_reenable_after_motor_fault", False)
         self.enable_by_pad()
         self.power_off(STOP_REASON_MOTOR_FAULT)
         self.power_on()
