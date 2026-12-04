@@ -31,9 +31,10 @@ diff_drive_node:
     joy_neutral_axes: [0, 1]
 
     # After a USB disconnect the node reopens the board and, if the motors were enabled, enables
-    # them again once the deadman is released and the sticks are centered. Gives up (stays
-    # DISABLED) after this many seconds from the reconnect. Needs joy_node's autorepeat_rate > 0
-    # (20 Hz in compose): with 0, no Joy arrives while idle and it always gives up.
+    # them again once the deadman is released and the sticks are centered. Never gives up (only
+    # Back / ~/enable false ends it, Issue #48): after this many seconds from the reconnect it
+    # keeps waiting and logs an error. Needs joy_node's autorepeat_rate > 0 (20 Hz in compose):
+    # with 0, no Joy arrives while idle and it waits forever.
     auto_reenable_wait_s: 10.0
 
     # When the firmware stops itself after a person's enable reached ACTIVE and both motors
@@ -42,8 +43,9 @@ diff_drive_node:
     # fault that clears puts torque on, and the robot moves if /cmd_vel has a command.
     # Never gives up and never waits longer (user decision 2026-12-04): after a failed attempt the
     # next ENABLE goes within 0.1 s of the node seeing DISABLED. A fault that never clears is
-    # waited for. A disable by Back / ~/enable false ends it; a lost USB link does not if the
-    # board comes back reporting the same stop. Attempts are counted in the log
+    # waited for. Only a disable by Back / ~/enable false ends it; a lost USB link does not. A
+    # board that comes back reset (stop reason none) keeps the reason seen before the loss, and
+    # then the pad must be neutral too. Attempts are counted in the log
     # and on /diagnostics. After a re-enable, a /cmd_vel younger than 0.5 s is followed from zero
     # under max_acceleration_rpm_per_s; an older one is dropped. Both can change at runtime;
     # turning one from false to true forgets an earlier enable for its own stop reasons only.
