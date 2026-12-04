@@ -122,10 +122,11 @@ class FakeFirmware:
             self.controller_fd = None
             self._pending = None
 
-    def reconnect(self) -> None:
+    def reconnect(self, stop_reason: int = 0) -> None:
+        # stop_reason other than 0: a board that kept running and still reports why it stopped.
         with self._lock:
             self.state = STATE_DISABLED
-            self.stop_reason = 0
+            self.stop_reason = stop_reason
             self._buffer.clear()
             self._open_pty()
 
@@ -712,7 +713,10 @@ class DiffDriveNodeTest(NodeTestBase):
         self.release_all(1.0)
         self.assert_reenabled_count(1)
 
-    def test_motor_fault_stop_before_the_disconnect_is_not_reenabled(self):
+    def test_motor_fault_stop_is_not_reenabled_by_a_board_that_comes_back_reset(self):
+        # The reset board reports no stop reason, so nothing tells the node to undo the stop.
+        # Whether to enable such a board is still open (Issue #48); a board that keeps the stop
+        # reason is re-enabled (test_fault_reenable_integration).
         self.enable_by_pad()
         self.firmware.set_state(STATE_DISABLED, STOP_REASON_MOTOR_FAULT)
         self.spin_for(0.15)
@@ -1136,19 +1140,38 @@ class PowerLossReenableTest(NodeTestBase):
         self.assertEqual(self.firmware.enable_count, 2)
         self.assertEqual(self.firmware.state, STATE_DISABLED)
 
-    def test_failed_reconnect_arming_does_not_hand_over_to_the_power_loss_path(self):
+    def test_failed_reconnect_arming_hands_over_to_the_stop_path_at_once(self):
+        # Issue #48 (user decision 2026-12-04): only a person's disable ends the automatic
+        # re-enable. The failed ENABLE leaves arming timeout, which the stop path undoes.
         self.enable_by_pad()
         self.firmware.arming_failures_remaining = 1
         self.unplug_and_replug()
         self.power_on()
-        self.wait_for_enable_count(2, timeout_s=4.0)  # The reconnect path, after the neutral check.
-        self.release_all(2.0)  # The arming times out and the reconnect path gives up.
-        self.power_off(STOP_REASON_ARMING_TIMEOUT)
-        self.power_on()
-        self.release_all(3.0)
+        self.wait_for_enable_count(3, timeout_s=4.0)
+        self.release_all(0.4)
+        self.assertEqual(self.firmware.enable_count, 3)
+        self.assertEqual(self.firmware.state, STATE_ACTIVE)
+        self.assertTrue(self.node._is_enable_intended)
+        # Not after the 1.5 s of the node's arming wait: within 0.1 s of the node seeing DISABLED.
+        failed_at = self.firmware.disabled_times[-1]
+        self.assertLessEqual(self.firmware.enable_times[-1] - failed_at,
+                             STATUS_PERIOD_S + REENABLE_DELAY_S + REENABLE_TIMING_MARGIN_S)
+
+    def test_failed_reconnect_arming_waits_for_the_power_without_giving_up(self):
+        # 24 V away and USB lost as well: the reconnect re-enable fails while the motors are
+        # silent, and the stop path enables them once they report again.
+        self.enable_by_pad()
+        self.power_off()
+        self.firmware.arming_failures_remaining = 1  # The fake arms without feedback otherwise.
+        self.unplug_and_replug()
+        self.wait_for_enable_count(2, timeout_s=4.0)
+        self.release_all(2.5)
         self.assertEqual(self.firmware.enable_count, 2)
-        self.assertFalse(self.node._is_enable_intended)
-        self.assertEqual(self.firmware.state, STATE_DISABLED)
+        self.assertTrue(self.node._is_enable_intended)
+        self.power_on()
+        self.wait_for_enable_count(3)
+        self.release_all(0.4)
+        self.assertEqual(self.firmware.state, STATE_ACTIVE)
 
     def test_enable_that_failed_for_lack_of_power_does_not_start_when_the_power_returns(self):
         self.power_off()

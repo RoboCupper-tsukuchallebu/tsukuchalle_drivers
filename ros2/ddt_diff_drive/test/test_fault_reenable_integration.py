@@ -207,6 +207,81 @@ class RetryForeverTest(FaultTestBase):
                                                      for value in values))
 
 
+class ReenableAcrossDisconnectTest(FaultTestBase):
+    """A lost USB link does not end the automatic re-enable (Issue #48, user decision 2026-12-04).
+
+    The board keeps running and comes back still reporting why it stopped.
+    """
+
+    def replug_keeping_the_fault_stop(self) -> None:
+        self.firmware.disconnect()
+        self.release_all(0.3)
+        self.firmware.reconnect(STOP_REASON_MOTOR_FAULT)
+        self.firmware.start_feedback(1, 0)
+        self.firmware.start_feedback(2, 0, fault=FAULT_CODE)
+
+    def test_motor_fault_stop_is_undone_after_a_replug_once_the_fault_clears(self):
+        self.enable_by_pad()
+        self.fault_stop()
+        self.release_all(0.15)
+        self.replug_keeping_the_fault_stop()
+        self.release_all(1.5)
+        self.assertEqual(self.firmware.enable_count, 1)  # Not while the motor reports the fault.
+        self.clear_fault()
+        self.wait_for_enable_count(2)
+        self.wait_for_active()
+        self.assertEqual(self.node._stop_reenable_count, 1)
+
+    def test_back_while_unplugged_still_ends_it(self):
+        self.enable_by_pad()
+        self.fault_stop()
+        self.release_all(0.15)
+        self.firmware.disconnect()
+        self.press(0.1, [BACK_BUTTON])
+        self.release_all(0.3)
+        self.firmware.reconnect(STOP_REASON_MOTOR_FAULT)
+        self.power_on()
+        self.release_all(2.0)
+        self.assertEqual(self.firmware.enable_count, 1)
+        self.assertEqual(self.firmware.state, STATE_DISABLED)
+
+    def test_parameter_off_is_still_respected_across_a_replug(self):
+        self.set_parameter("auto_reenable_after_motor_fault", False)
+        self.enable_by_pad()
+        self.fault_stop()
+        self.release_all(0.15)
+        self.replug_keeping_the_fault_stop()
+        self.clear_fault()
+        self.release_all(2.0)
+        self.assertEqual(self.firmware.enable_count, 1)
+        self.assertEqual(self.firmware.state, STATE_DISABLED)
+
+
+class ParameterIndependenceTest(FaultTestBase):
+    """Turning one parameter on forgets an old enable only for the stop reasons it covers."""
+
+    def test_turning_the_power_loss_parameter_on_keeps_a_motor_fault_retry(self):
+        self.set_parameter("auto_reenable_after_power_loss", False)
+        self.enable_by_pad()
+        self.fault_stop()
+        self.release_all(0.2)
+        self.set_parameter("auto_reenable_after_power_loss", True)
+        self.clear_fault()
+        self.wait_for_enable_count(2)
+        self.wait_for_active()
+
+    def test_turning_the_motor_fault_parameter_on_still_forgets_an_old_fault_stop(self):
+        self.set_parameter("auto_reenable_after_motor_fault", False)
+        self.enable_by_pad()
+        self.fault_stop()
+        self.release_all(0.2)
+        self.set_parameter("auto_reenable_after_motor_fault", True)
+        self.clear_fault()
+        self.release_all(2.0)
+        self.assertEqual(self.firmware.enable_count, 1)
+        self.assertEqual(self.firmware.state, STATE_DISABLED)
+
+
 class ResumeLatestCommandTest(FaultTestBase):
     """After an automatic re-enable, a fresh command is followed from zero (Issue #48)."""
 
