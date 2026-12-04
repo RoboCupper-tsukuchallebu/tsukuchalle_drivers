@@ -20,6 +20,7 @@ from test_node_integration import (
     STATE_ACTIVE,
     STATE_DISABLED,
     STATUS_PERIOD_S,
+    STICK_Y_AXIS,
     STOP_REASON_FEEDBACK_LOST,
     STOP_REASON_MOTOR_FAULT,
     NodeTestBase,
@@ -265,6 +266,96 @@ class ReenableAcrossDisconnectTest(FaultTestBase):
         self.release_all(2.0)
         self.assertEqual(self.firmware.enable_count, 1)
         self.assertEqual(self.firmware.state, STATE_DISABLED)
+
+
+class ReenableAfterABoardResetTest(FaultTestBase):
+    """The board is powered over USB, so unplugging it resets it (review of PR #50).
+
+    It comes back DISABLED with no stop reason; the node keeps the reason it saw before the loss.
+    Since the board no longer tells why it stopped, the pad must be at rest as after any replug.
+    """
+
+    def replug_a_reset_board_with_the_fault(self) -> None:
+        self.firmware.disconnect()
+        self.release_all(0.3)
+        self.firmware.reconnect()
+        self.firmware.start_feedback(1, 0)
+        self.firmware.start_feedback(2, 0, fault=FAULT_CODE)
+
+    def stop_for_a_fault_and_replug(self) -> None:
+        self.enable_by_pad()
+        self.fault_stop()
+        self.release_all(0.15)
+        self.replug_a_reset_board_with_the_fault()
+
+    def test_motor_fault_stop_is_undone_once_the_fault_clears(self):
+        self.stop_for_a_fault_and_replug()
+        self.release_all(1.5)
+        self.assertEqual(self.firmware.enable_count, 1)  # Not while the motor reports the fault.
+        report = self.node._reenable_report()
+        self.assertTrue(report.is_retrying)
+        self.assertEqual(report.stop_reason, "motor fault")
+        self.clear_fault()
+        self.wait_for_enable_count(2)
+        self.wait_for_active()
+        self.assertEqual(self.node._stop_reenable_count, 1)
+
+    def test_waits_for_the_pad_to_be_at_rest(self):
+        self.stop_for_a_fault_and_replug()
+        self.clear_fault()
+        self.press(1.5, axes={STICK_Y_AXIS: 0.5})
+        self.assertEqual(self.firmware.enable_count, 1)
+        self.assertTrue(self.node._reenable_report().is_retrying)
+        self.wait_for_enable_count(2)
+        self.wait_for_active()
+
+    def test_power_loss_parameter_does_not_decide_it(self):
+        self.set_parameter("auto_reenable_after_power_loss", False)
+        self.stop_for_a_fault_and_replug()
+        self.clear_fault()
+        self.wait_for_enable_count(2, timeout_s=4.0)
+        self.wait_for_active()
+
+    def test_motor_fault_parameter_off_keeps_the_motors_stopped(self):
+        self.set_parameter("auto_reenable_after_motor_fault", False)
+        self.stop_for_a_fault_and_replug()
+        self.clear_fault()
+        self.release_all(2.0)
+        self.assertEqual(self.firmware.enable_count, 1)
+        self.assertEqual(self.firmware.state, STATE_DISABLED)
+
+    def test_back_while_unplugged_still_ends_it(self):
+        self.enable_by_pad()
+        self.fault_stop()
+        self.release_all(0.15)
+        self.firmware.disconnect()
+        self.press(0.1, [BACK_BUTTON])
+        self.release_all(0.3)
+        self.firmware.reconnect()
+        self.power_on()
+        self.release_all(2.0)
+        self.assertEqual(self.firmware.enable_count, 1)
+        self.assertEqual(self.firmware.state, STATE_DISABLED)
+
+    def test_back_after_the_replug_still_ends_it(self):
+        self.stop_for_a_fault_and_replug()
+        self.release_all(1.0)
+        self.press(0.1, [BACK_BUTTON])
+        self.release_all(0.2)
+        self.clear_fault()
+        self.release_all(2.0)
+        self.assertEqual(self.firmware.enable_count, 1)
+        self.assertFalse(self.node._reenable_report().is_retrying)
+
+    def test_a_second_replug_keeps_the_reason(self):
+        self.stop_for_a_fault_and_replug()
+        self.release_all(1.0)
+        self.replug_a_reset_board_with_the_fault()
+        self.release_all(1.5)
+        self.assertEqual(self.firmware.enable_count, 1)
+        self.clear_fault()
+        self.wait_for_enable_count(2)
+        self.wait_for_active()
 
 
 class ParameterIndependenceTest(FaultTestBase):

@@ -604,17 +604,19 @@ class DiffDriveNodeTest(NodeTestBase):
         self.release_all(1.0)
         self.assert_reenabled_count(2)
 
-    def test_reenable_is_abandoned_after_the_wait(self):
+    def test_reenable_keeps_waiting_for_neutral_after_the_wait(self):
+        # Issue #48, user decision 2026-12-04: only a person's disable ends the automatic
+        # re-enable. The wait only decides when the node starts to complain in the log.
         self.set_parameter("auto_reenable_wait_s", 1.0)
         self.enable_by_pad()
         self.unplug_and_replug(buttons=[DEADMAN_BUTTON])
         self.press(1.5, [DEADMAN_BUTTON])
         self.assert_reenabled_count(1)
-        self.release_all(0.5)
-        self.assert_reenabled_count(1)
-        self.press(0.1, [START_BUTTON])
-        self.release_all(0.4)
-        self.assertEqual(self.firmware.state, STATE_ACTIVE)
+        self.assertEqual(self.node._connection, "WAITING_NEUTRAL")
+        self.assertTrue(self.node._is_enable_intended)
+        self.assertTrue(self.node._reenable_report().is_retrying)
+        self.release_all(1.0)
+        self.assert_reenabled_count(2)
 
     def test_no_joy_at_all_is_not_neutral(self):
         self.set_parameter("auto_reenable_wait_s", 1.0)
@@ -624,6 +626,10 @@ class DiffDriveNodeTest(NodeTestBase):
         self.firmware.reconnect()
         self.spin_for(2.0)
         self.assert_reenabled_count(1)
+        self.assertEqual(self.node._connection, "WAITING_NEUTRAL")
+        self.assertTrue(self.node._is_enable_intended)
+        self.release_all(1.0)
+        self.assert_reenabled_count(2)
 
     def test_without_pad_enable_the_reenable_needs_no_joy(self):
         self.set_parameter("joy_enable_button", -1)
@@ -712,18 +718,6 @@ class DiffDriveNodeTest(NodeTestBase):
         self.press(0.3, [DEADMAN_BUTTON])
         self.release_all(1.0)
         self.assert_reenabled_count(1)
-
-    def test_motor_fault_stop_is_not_reenabled_by_a_board_that_comes_back_reset(self):
-        # The reset board reports no stop reason, so nothing tells the node to undo the stop.
-        # Whether to enable such a board is still open (Issue #48); a board that keeps the stop
-        # reason is re-enabled (test_fault_reenable_integration).
-        self.enable_by_pad()
-        self.firmware.set_state(STATE_DISABLED, STOP_REASON_MOTOR_FAULT)
-        self.spin_for(0.15)
-        self.unplug_and_replug()
-        self.release_all(2.0)
-        self.assertEqual(self.firmware.enable_count, 1)
-        self.assertEqual(self.firmware.state, STATE_DISABLED)
 
     def test_manual_disable_before_the_disconnect_is_not_reenabled_after_a_power_loss_stop(self):
         self.enable_by_pad()
@@ -854,6 +848,22 @@ class PowerLossReenableTest(NodeTestBase):
         self.assertEqual(self.firmware.state, STATE_ACTIVE)
         self.assertEqual(self.node._stop_reenable_count, 1)
         self.assertIn("stop_reenables=1", self.node._describe_state())
+
+    def test_power_loss_stop_across_a_replug_outlasts_the_pad_wait(self):
+        # Review of PR #50: the end of the pad wait used to forget the enable.
+        self.set_parameter("auto_reenable_wait_s", 0.5)
+        self.enable_by_pad()
+        self.power_off()
+        self.firmware.disconnect()
+        self.press(0.3, axes={STICK_Y_AXIS: 0.5})
+        self.firmware.reconnect(STOP_REASON_FEEDBACK_LOST)
+        self.power_on()
+        self.press(1.5, axes={STICK_Y_AXIS: 0.5})
+        self.assertEqual(self.firmware.enable_count, 1)  # Never while the stick is held.
+        self.assertTrue(self.node._is_enable_intended)
+        self.release_all(1.0)
+        self.assertEqual(self.firmware.enable_count, 2)
+        self.assertEqual(self.firmware.state, STATE_ACTIVE)
 
     def test_reenables_without_a_neutral_pad(self):
         self.enable_by_pad()
