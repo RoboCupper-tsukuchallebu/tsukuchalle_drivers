@@ -278,6 +278,9 @@ class DiffDriveNode(Node):
         self._stop_reenable_attempt_count = 0  # ENABLEs sent, since start.
         self._stop_reenable_attempts_in_a_row = 0  # Since the last ACTIVE or a person's ENABLE.
         self._stop_reenable_reason = 0  # The stop reason the current attempt is undoing.
+        # The stop reason pending when the board was lost. The board is powered over USB, so it
+        # comes back reset (DISABLED, no stop reason); this keeps the reason (review of PR #50).
+        self._carried_stop_reason = 0
         self._enable_sent_at = 0.0  # time.monotonic() of the last ENABLE.
         # The fault codes forgotten at the last ENABLE, for /diagnostics while they are cleared.
         self._fault_codes_before_enable = NO_FAULT_CODE_TEXT
@@ -415,8 +418,9 @@ class DiffDriveNode(Node):
         # `ros2 param set`. A stop of another reason keeps its retry, since each reason is
         # decided by its own parameter alone. Without a usable board (reconnecting, or no
         # STATUS yet) the stop reason is unknown, so the enable is forgotten.
-        if not self._is_board_ready or self._bridge.stop_reason in stop_reasons:
+        if not self._is_board_ready or self._pending_stop_reason() in stop_reasons:
             self._is_enable_intended = False
+            self._carried_stop_reason = 0
 
     def _on_cmd_vel(self, message: Twist) -> None:
         now = time.monotonic()
@@ -619,6 +623,7 @@ class DiffDriveNode(Node):
         now = time.monotonic()
         was_enabled = self._was_enabled or self._is_enabled_by_last_status(now)
         is_stop_reenable_kept = self._is_stop_reenable_pending_by_last_status(now)
+        pending_stop_reason = self._pending_stop_reason()
         state_name = STATE_NAMES.get(self._firmware_state, "unknown")
         self._close_bridge()
         self._was_enabled = was_enabled
@@ -638,6 +643,10 @@ class DiffDriveNode(Node):
             # fault, for instance) stays: the board that comes back still reports it, and the
             # stop path waits for both motors to report no fault (Issue #48).
             self._is_enable_intended = False
+        is_reason_kept = (was_enabled or is_stop_reenable_kept) and self._is_enable_intended
+        self._carried_stop_reason = (pending_stop_reason
+                                     if is_reason_kept and self._is_reenable_allowed(
+                                         pending_stop_reason) else 0)
         self.get_logger().error(f"lost the board: {error}; reconnecting "
                                 f"(was {state_name}, disconnect #{self._disconnect_count} "
                                 f"since start)")
@@ -726,12 +735,13 @@ class DiffDriveNode(Node):
             self._connection = ARMING
             self._begin_arming("automatic re-enable after board reconnect")
         elif now > self._reconnected_at + self._auto_reenable_wait_s:  # Live: edits apply.
-            self._connection = CONNECTED
-            self._was_enabled = False
-            self._is_enable_intended = False  # Stay DISABLED until a person enables again.
+            # Not the end (Issue #48, user decision 2026-12-04: only a person's disable ends the
+            # automatic re-enable). The pad check of Issue #6 stays: the node keeps waiting.
             self.get_logger().error(
-                "auto re-enable abandoned: sticks or deadman not neutral within "
-                f"{self._auto_reenable_wait_s} s; staying DISABLED until enabled by hand")
+                "auto re-enable still waiting: sticks or deadman not neutral for "
+                f"{now - self._reconnected_at:.0f} s; release them, or press Back (or call "
+                "~/enable with data: false) to stay disabled",
+                throttle_duration_sec=LOG_THROTTLE_S)
 
     def _finish_rearming(self) -> None:
         self._connection = CONNECTED
@@ -747,6 +757,7 @@ class DiffDriveNode(Node):
                                    f"{source} (after {self._stop_reenable_attempts_in_a_row} "
                                    "attempts in a row)")
         self._is_enable_intended = False
+        self._carried_stop_reason = 0
         self._stop_reenable_attempts_in_a_row = 0
         if not self._was_enabled:
             return
@@ -769,12 +780,25 @@ class DiffDriveNode(Node):
             return self._is_fault_reenable_enabled
         return stop_reason in POWER_LOSS_STOP_REASONS and self._is_power_loss_reenable_enabled
 
+    def _is_reason_carried(self) -> bool:
+        # A reset board says nothing about why it stopped: the reason seen before the loss holds.
+        bridge = self._bridge
+        return (bridge is not None and bridge.state == STATE_DISABLED and bridge.stop_reason == 0
+                and self._carried_stop_reason != 0)
+
+    def _pending_stop_reason(self) -> int:
+        if self._is_reason_carried():
+            return self._carried_stop_reason
+        return 0 if self._bridge is None else self._bridge.stop_reason
+
     def _is_reenable_stop_pending(self) -> bool:
         bridge = self._bridge
         return (bridge is not None and bridge.state == STATE_DISABLED
-                and self._is_reenable_allowed(bridge.stop_reason))
+                and self._is_reenable_allowed(self._pending_stop_reason()))
 
     def _track_enable_intent(self) -> None:
+        if self._bridge.state != STATE_DISABLED or self._bridge.stop_reason != 0:
+            self._carried_stop_reason = 0
         if self._disable_requested_at is None and self._bridge.state == STATE_ACTIVE:
             self._is_enable_intended = True
             self._stop_reenable_attempts_in_a_row = 0
@@ -798,22 +822,33 @@ class DiffDriveNode(Node):
             return False
         if bridge.last_status_time is None or now - bridge.last_status_time > STATUS_STALE_S:
             return False
-        return self._is_reenable_stop_pending() and self._are_both_motors_reporting(now)
+        if not (self._is_reenable_stop_pending() and self._are_both_motors_reporting(now)):
+            return False
+        if self._is_reason_carried() and not self._is_pad_neutral(now):
+            # The board was reset, as after any replug (Issue #6): not while the pad is in use.
+            self.get_logger().warn(
+                "automatic re-enable after a board reset waits for the sticks and the deadman "
+                "to be neutral", throttle_duration_sec=LOG_THROTTLE_S)
+            return False
+        return True
 
     def _advance_stop_reenable(self, now: float) -> None:
         # No limit and no growing wait (Issue #48, user decision 2026-12-04). Nothing here gives
         # up: _is_enable_intended is cleared by a person's disable, by turning on the parameter
-        # of the pending stop reason, by a lost board whose stop neither path undoes, and by
-        # the end of the pad wait after a reconnect (Issue #6; still open in Issue #48).
+        # of the pending stop reason, and by a lost board whose stop neither path undoes.
         if not self._is_stop_reenable_due(now):
             return
-        reason = self._bridge.stop_reason
+        is_reason_carried = self._is_reason_carried()
+        reason = self._pending_stop_reason()
         self._stop_reenable_attempt_count += 1
         self._stop_reenable_attempts_in_a_row += 1
         self._stop_reenable_reason = reason
+        pad_text = ("the pad is neutral" if is_reason_carried
+                    else "without checking the pad")
+        carried_text = " before the board reset" if is_reason_carried else ""
         self.get_logger().warn(
-            f"firmware stopped with stop_reason={STOP_REASONS.get(reason, reason)} and both "
-            "motors report no fault; enabling them again without checking the pad (attempt "
+            f"firmware stopped with stop_reason={STOP_REASONS.get(reason, reason)}{carried_text} "
+            f"and both motors report no fault; enabling them again, {pad_text} (attempt "
             f"{self._stop_reenable_attempts_in_a_row} in a row, "
             f"{self._stop_reenable_attempt_count} since start)")
         self._begin_arming(STOP_REENABLE_ARMING_SOURCE)
@@ -873,12 +908,13 @@ class DiffDriveNode(Node):
                                 f"({self._describe_fault_codes()}); {outcome}")
 
     def _reenable_report(self) -> ReenableReport:
-        bridge = self._bridge
-        stop_reason = 0 if bridge is None else bridge.stop_reason
+        stop_reason = self._pending_stop_reason()
         is_attempt_running = (self._arming_deadline is not None
                               and self._arming_source == STOP_REENABLE_ARMING_SOURCE)
-        is_waiting = (self._is_enable_intended and self._connection == CONNECTED
-                      and self._disable_requested_at is None and self._is_reenable_stop_pending())
+        is_waiting_for_pad = self._connection == WAITING_NEUTRAL
+        is_waiting = (self._is_enable_intended and self._disable_requested_at is None
+                      and (is_waiting_for_pad or (self._connection == CONNECTED
+                                                  and self._is_reenable_stop_pending())))
         return ReenableReport(
             firmware_state=STATE_NAMES.get(self._firmware_state, "unknown"),
             stop_reason=STOP_REASONS.get(stop_reason, "unknown"),
