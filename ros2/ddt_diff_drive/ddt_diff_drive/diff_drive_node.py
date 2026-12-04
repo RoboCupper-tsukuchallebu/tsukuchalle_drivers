@@ -621,6 +621,8 @@ class DiffDriveNode(Node):
         if not self._is_board_ready:
             return
         now = time.monotonic()
+        # An ACTIVE that no control tick has seen yet (a ~/enable just before the loss) counts.
+        self._track_enable_intent()
         was_enabled = self._was_enabled or self._is_enabled_by_last_status(now)
         is_stop_reenable_kept = self._is_stop_reenable_pending_by_last_status(now)
         pending_stop_reason = self._pending_stop_reason()
