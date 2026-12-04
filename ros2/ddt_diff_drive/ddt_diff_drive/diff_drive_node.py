@@ -778,8 +778,9 @@ class DiffDriveNode(Node):
         return self._is_reenable_stop_pending() and self._are_both_motors_reporting(now)
 
     def _advance_stop_reenable(self, now: float) -> None:
-        # No limit and no growing wait (Issue #48, user decision 2026-12-04): only a disable by
-        # a person clears _is_enable_intended and ends it.
+        # No limit and no growing wait (Issue #48, user decision 2026-12-04). Nothing here gives
+        # up: _is_enable_intended is cleared by a person's disable, by turning a parameter on,
+        # and by a lost board that the reconnect does not enable again.
         if not self._is_stop_reenable_due(now):
             return
         reason = self._bridge.stop_reason
