@@ -1,32 +1,32 @@
-"""Automatic re-enable after a motor fault and resuming the latest command (Issue #48).
+"""Automatic re-enable after a firmware stop, retried without end, and resuming the latest command.
 
-Runs the real node against the pseudo-terminal firmware of test_node_integration.
+Issue #48. Runs the real node against the pseudo-terminal firmware of test_node_integration.
 """
 
 import time
 import unittest
 from unittest import mock
 
+from diagnostic_msgs.msg import DiagnosticArray
 from rclpy.parameter import Parameter
 
-from ddt_diff_drive import diff_drive_node
-from ddt_diff_drive.fault_reenable import FaultReenablePolicy
+from ddt_diff_drive.reenable_diagnostics import REENABLE_DIAGNOSTIC_NAME
 from test_node_integration import (
     BACK_BUTTON,
+    FEEDBACK_SILENCE_S,
+    MORE_THAN_THE_OLD_LIMIT,
+    REENABLE_DELAY_S,
+    REENABLE_TIMING_MARGIN_S,
     STATE_ACTIVE,
     STATE_DISABLED,
+    STATUS_PERIOD_S,
     STOP_REASON_FEEDBACK_LOST,
     STOP_REASON_MOTOR_FAULT,
-    FEEDBACK_SILENCE_S,
     NodeTestBase,
     forward_twist,
 )
 
 FAULT_CODE = 0x1E  # Overheat 1 in the motor's table; any non-zero code stops the firmware.
-DELAY_MARGIN_S = 0.1
-# Short numbers so that the back-off and the give-up fit in a test. Same shape as the real ones.
-SHORT_POLICY = FaultReenablePolicy(first_delay_s=0.3, max_delay_s=0.6, quick_refault_s=1.5,
-                                   refault_window_s=600.0, max_quick_refaults=3)
 
 
 class FaultTestBase(NodeTestBase):
@@ -64,17 +64,15 @@ class FaultTestBase(NodeTestBase):
 
 
 class MotorFaultReenableTest(FaultTestBase):
-    def test_reenables_after_the_first_delay_once_the_fault_clears(self):
+    def test_reenables_once_the_fault_clears(self):
         self.enable_by_pad()
-        stopped_at = self.fault_stop()
+        self.fault_stop()
         self.clear_fault()
-        self.release_all(0.6)
-        self.assertEqual(self.firmware.enable_count, 1)  # Still inside the 1 s wait.
-        self.wait_for_enable_count(2)
-        self.assertGreaterEqual(self.firmware.enable_times[-1] - stopped_at, 1.0 - DELAY_MARGIN_S)
+        self.wait_for_enable_count(2, timeout_s=1.0)
+        self.assertEqual(self.firmware.enable_count, 2)
         self.wait_for_active()
-        self.assertEqual(self.node._fault_reenable_count, 1)
-        self.assertIn("fault_reenables=1", self.node._describe_state())
+        self.assertEqual(self.node._stop_reenable_count, 1)
+        self.assertIn("stop_reenables=1", self.node._describe_state())
 
     def test_waits_while_a_motor_still_reports_the_fault(self):
         self.enable_by_pad()
@@ -136,94 +134,77 @@ class MotorFaultReenableTest(FaultTestBase):
         self.assertIn("0x1E", stop_messages[0])
 
 
-class MotorFaultBackOffTest(FaultTestBase):
-    def setUp(self):
-        patcher = mock.patch.object(diff_drive_node, "MOTOR_FAULT_REENABLE_POLICY", SHORT_POLICY)
-        patcher.start()
-        self.addCleanup(patcher.stop)
-        super().setUp()
+class RetryForeverTest(FaultTestBase):
+    """Issue #48 (user decision 2026-12-04): never give up, never wait longer."""
 
-    def refault_after_reenable(self, expected_enable_count: int) -> float:
+    def test_keeps_trying_after_many_failed_attempts(self):
+        self.enable_by_pad()
+        self.fault_stop()
+        self.firmware.arming_failures_remaining = MORE_THAN_THE_OLD_LIMIT
         self.clear_fault()
-        self.wait_for_enable_count(expected_enable_count)
-        enabled_at = self.firmware.enable_times[-1]
+        self.wait_for_enable_count(MORE_THAN_THE_OLD_LIMIT + 2, timeout_s=15.0)
         self.wait_for_active()
-        self.fault_stop()  # Well inside quick_refault_s.
-        return enabled_at
+        self.assertTrue(self.node._is_enable_intended)
+        # The wait does not grow: every ENABLE follows the DISABLED before it closely.
+        failed_at = self.firmware.disabled_times[-MORE_THAN_THE_OLD_LIMIT:]
+        retried_at = self.firmware.enable_times[-MORE_THAN_THE_OLD_LIMIT:]
+        delays = [retry - failure for failure, retry in zip(failed_at, retried_at)]
+        self.assertLessEqual(max(delays), STATUS_PERIOD_S + REENABLE_DELAY_S
+                             + REENABLE_TIMING_MARGIN_S)
 
-    def test_waits_longer_after_each_quick_refault_then_gives_up(self):
+    def test_keeps_trying_after_many_quick_refaults(self):
+        # The old rule gave up after 5 quick re-faults.
         self.enable_by_pad()
-        stopped_at = self.fault_stop()
-        waits = []
-        for expected_enable_count in (2, 3, 4):
-            enabled_at = self.refault_after_reenable(expected_enable_count)
-            waits.append(enabled_at - stopped_at)
-            stopped_at = time.monotonic()
-        # 0.3 (first), 0.6 (after one quick re-fault), 0.6 (capped); the third quick re-fault
-        # gives up.
-        self.assertGreaterEqual(waits[0], 0.3 - DELAY_MARGIN_S)
-        self.assertGreaterEqual(waits[1], 0.6 - DELAY_MARGIN_S)
-        self.assertGreaterEqual(waits[2], 0.6 - DELAY_MARGIN_S)
-        self.clear_fault()
-        self.release_all(2.0)
-        self.assertEqual(self.firmware.enable_count, 4)
-        self.assertEqual(self.firmware.state, STATE_DISABLED)
-        self.assertFalse(self.node._is_enable_intended)
+        for expected_enable_count in range(2, 9):
+            with self.subTest(expected_enable_count):
+                self.fault_stop()
+                self.clear_fault()
+                self.wait_for_enable_count(expected_enable_count)
+                self.wait_for_active()
+        self.assertEqual(self.node._stop_reenable_count, 7)
 
-    def test_person_enable_after_giving_up_starts_afresh(self):
+    def test_reenables_within_a_status_period_after_the_fault_clears(self):
         self.enable_by_pad()
         self.fault_stop()
-        for expected_enable_count in (2, 3, 4):
-            self.refault_after_reenable(expected_enable_count)
+        self.release_all(0.3)
         self.clear_fault()
-        self.release_all(1.0)
-        self.assertEqual(self.firmware.enable_count, 4)
-        self.enable_by_pad()
-        self.fault_stop()
-        self.clear_fault()
-        self.wait_for_enable_count(6, timeout_s=1.5)
-        self.assertEqual(self.firmware.enable_count, 6)
-
-    def test_enable_service_while_active_does_not_reset_the_count(self):
-        # Something that calls ~/enable true again and again must not lift the give-up.
-        self.enable_by_pad()
-        self.fault_stop()
-        self.refault_after_reenable(2)
-        self.clear_fault()
-        self.wait_for_enable_count(3)
-        self.wait_for_active()
-        self.assertTrue(self.call_enable(True).success)
-        self.assertEqual(self.firmware.enable_count, 3)  # ACTIVE: no ENABLE was sent.
-        self.fault_stop()
-        self.refault_after_reenable(4)
-        self.clear_fault()
-        self.release_all(1.5)
-        self.assertEqual(self.firmware.enable_count, 4)
-        self.assertFalse(self.node._is_enable_intended)
-
-    def test_long_active_run_starts_the_count_again(self):
-        self.enable_by_pad()
-        self.fault_stop()
-        self.refault_after_reenable(2)
-        self.clear_fault()
-        self.wait_for_enable_count(3)
-        self.wait_for_active()
-        self.release_all(SHORT_POLICY.quick_refault_s + 0.2)
-        stopped_at = self.fault_stop()
-        self.clear_fault()
-        self.wait_for_enable_count(4)
-        wait_s = self.firmware.enable_times[-1] - stopped_at
-        self.assertLess(wait_s, SHORT_POLICY.max_delay_s - DELAY_MARGIN_S)
-
-    def test_attempt_that_times_out_is_retried_with_a_longer_wait(self):
-        self.enable_by_pad()
-        self.fault_stop()
-        self.clear_fault()
-        self.firmware.arming_failures_remaining = 1
+        cleared_at = time.monotonic()
         self.wait_for_enable_count(2)
-        self.wait_for_enable_count(3, timeout_s=4.0)
-        self.wait_for_active()
-        self.assertEqual(self.firmware.enable_count, 3)
+        # The node sees the cleared fault at the next feedback (10 ms) and sends at the next tick.
+        self.assertLess(self.firmware.enable_times[-1] - cleared_at, REENABLE_DELAY_S
+                        + REENABLE_TIMING_MARGIN_S)
+
+    def test_person_enable_starts_the_count_in_a_row_again(self):
+        self.enable_by_pad()
+        self.fault_stop()
+        self.firmware.arming_failures_remaining = 2
+        self.clear_fault()
+        self.wait_for_enable_count(3, timeout_s=3.0)
+        self.assertGreaterEqual(self.node._stop_reenable_attempts_in_a_row, 2)
+        self.press(0.1, [BACK_BUTTON])
+        self.release_all(0.5)
+        self.enable_by_pad()
+        self.assertEqual(self.node._stop_reenable_attempts_in_a_row, 0)
+
+    def test_attempt_count_reaches_diagnostics(self):
+        received = []
+        self.client_node.create_subscription(DiagnosticArray, "/diagnostics",
+                                             received.append, 10)
+        self.enable_by_pad()
+        self.fault_stop()
+        self.firmware.arming_failures_remaining = 2
+        self.clear_fault()
+        self.wait_for_enable_count(3, timeout_s=3.0)
+        self.release_all(1.2)  # At least one periodic message.
+        statuses = [status for message in received for status in message.status
+                    if status.name == REENABLE_DIAGNOSTIC_NAME]
+        self.assertTrue(statuses)
+        values = [{item.key: item.value for item in status.values} for status in statuses]
+        attempts_in_a_row = [int(value["attempts in a row"]) for value in values]
+        self.assertGreaterEqual(max(attempts_in_a_row), 2)
+        self.assertGreaterEqual(int(values[-1]["attempts since start"]), 3)
+        self.assertIn("motor 2 fault 0x1E", " ".join(value["last fault codes"]
+                                                     for value in values))
 
 
 class ResumeLatestCommandTest(FaultTestBase):
@@ -262,6 +243,21 @@ class ResumeLatestCommandTest(FaultTestBase):
         self.spin_for(0.02, forward_twist())
         self.release_all(0.5)
         self.assert_ramps_from_zero_toward_the_command()
+
+    def test_command_older_than_half_a_second_is_not_resumed_with_a_long_timeout(self):
+        # command_timeout_s of 2 s must not stretch the 0.5 s of the resume.
+        self.set_parameter("command_timeout_s", 2.0)
+        self.enable_by_pad()
+        self.power_off()
+        self.spin_for(0.02, forward_twist())
+        self.release_all(0.7)
+        self.firmware.velocities.clear()
+        self.power_on()
+        self.wait_for_enable_count(2)
+        self.wait_for_active()
+        self.release_all(0.4)
+        self.assertTrue(self.firmware.velocities)
+        self.assertEqual(set(self.firmware.velocities), {(0, 0)})
 
     def test_command_older_than_half_a_second_is_not_resumed(self):
         self.enable_by_pad()
