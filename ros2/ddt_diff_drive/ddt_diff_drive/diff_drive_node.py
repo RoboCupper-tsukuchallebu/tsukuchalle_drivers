@@ -489,6 +489,7 @@ class DiffDriveNode(Node):
             return
         self._supersede_auto_reenable(f"joy button {button}")
         logger.info(f"enable requested by joy button {button}")
+        self._restart_fault_reenable()
         self._begin_arming(f"joy button {button}")
 
     def _disable_by_pad(self, button: int) -> None:
@@ -561,6 +562,7 @@ class DiffDriveNode(Node):
     def _enable(self) -> bool:
         if self._bridge.state == STATE_ACTIVE:
             return True  # Repeating enable while moving must not disturb the speed.
+        self._restart_fault_reenable()
         if self._arming_deadline is None:
             self._begin_arming("~/enable")
         is_active = self._bridge.wait_for_state(STATE_ACTIVE, STATE_WAIT_S)
@@ -752,8 +754,6 @@ class DiffDriveNode(Node):
         self.get_logger().info(f"auto re-enable cancelled by {source}")
 
     def _supersede_auto_reenable(self, source: str) -> None:
-        # A person's enable starts the motor fault path afresh (its count and give-up).
-        self._fault_reenable = FaultReenableState()
         if self._connection != WAITING_NEUTRAL:
             return
         self._connection = CONNECTED
@@ -898,6 +898,11 @@ class DiffDriveNode(Node):
         self.get_logger().error(
             f"{what}; enabling again in {state.next_attempt_at - now:.1f} s once both motors "
             f"report no fault ({quick_refault_count} quick re-faults in a row)")
+
+    def _restart_fault_reenable(self) -> None:
+        # Only where a person's enable really starts the motors: an enable while ACTIVE sends
+        # nothing and must not lift the give-up of a motor that keeps faulting.
+        self._fault_reenable = FaultReenableState()
 
     def _is_fault_reenable_due(self, now: float) -> bool:
         bridge = self._bridge
