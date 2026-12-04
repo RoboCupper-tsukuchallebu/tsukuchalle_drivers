@@ -309,7 +309,7 @@ class DiffDriveNode(Node):
         self._fault_attempt_count = 0
         self._previous_firmware_state = None  # As seen by the last control tick.
         # The newest /cmd_vel, kept also while not ACTIVE; only an automatic re-enable uses it.
-        self._latest_command = WheelTargets()
+        self._latest_twist = (0.0, 0.0)  # (linear m/s, angular rad/s), converted on use.
         self._latest_command_time = None
         self._lost_at = 0.0
         self._next_reconnect_at = 0.0
@@ -435,14 +435,13 @@ class DiffDriveNode(Node):
 
     def _on_cmd_vel(self, message: Twist) -> None:
         now = time.monotonic()
-        wheels = twist_to_wheels(message.linear.x, message.angular.z, self._config)
-        self._latest_command = wheels
+        self._latest_twist = (message.linear.x, message.angular.z)
         self._latest_command_time = now
         # Commands sent while disabled must not start the motors on an enable by a person.
         if (self._firmware_state != STATE_ACTIVE or self._disable_requested_at is not None
                 or now < self._ignore_commands_until):
             return
-        self._requested = wheels
+        self._requested = twist_to_wheels(message.linear.x, message.angular.z, self._config)
         self._last_command_time = now
 
     def _on_joy(self, message: Joy) -> None:
@@ -856,7 +855,7 @@ class DiffDriveNode(Node):
         max_age_s = min(RESUME_COMMAND_MAX_AGE_S, self._command_timeout_s)
         if self._latest_command_time is None or now - self._latest_command_time >= max_age_s:
             return
-        self._requested = self._latest_command
+        self._requested = twist_to_wheels(*self._latest_twist, self._config)
         self._last_command_time = self._latest_command_time
 
     def _describe_fault_codes(self) -> str:
