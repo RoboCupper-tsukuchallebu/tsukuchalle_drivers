@@ -141,6 +141,9 @@ services:
 
   # velodyne_pointcloud_node is tsukuchalle_velodyne (ros2/velodyne/tsukuchalle_velodyne), not ros-drivers'
   # velodyne_transform_node. To use another calibration, mount it and change `calibration:=`.
+  # min_range (user decision 2026-11-30): 0.1 m, so obstacles close to the body are seen (the node default 0.9 m left
+  # about 0.6 m around the body without points). Parts of the robot itself now appear in /velodyne_points: lightnav's
+  # obstacle_monitor must drop them with its body box (lightweight-nav-stack #105). Override: VELODYNE_MIN_RANGE_M in .env.
   velodyne-transform:
     <<: *ros-common
     profiles: [velodyne]
@@ -151,3 +154,5 @@ services:
       - --ros-args
       - -p
       - calibration:=/ws/install/tsukuchalle_velodyne/share/tsukuchalle_velodyne/config/32db.yaml
+      - -p
+      - min_range:=${VELODYNE_MIN_RANGE_M:-0.1}
