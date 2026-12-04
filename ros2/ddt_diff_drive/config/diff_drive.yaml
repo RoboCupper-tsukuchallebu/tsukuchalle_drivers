@@ -42,10 +42,11 @@ diff_drive_node:
     # fault that clears puts torque on, and the robot moves if /cmd_vel has a command.
     # Never gives up and never waits longer (user decision 2026-12-04): after a failed attempt the
     # next ENABLE goes within 0.1 s of the node seeing DISABLED. A fault that never clears is
-    # waited for. Only a disable by Back / ~/enable false ends it. Attempts are counted in the log
+    # waited for. A disable by Back / ~/enable false ends it; a lost USB link does not if the
+    # board comes back reporting the same stop. Attempts are counted in the log
     # and on /diagnostics. After a re-enable, a /cmd_vel younger than 0.5 s is followed from zero
     # under max_acceleration_rpm_per_s; an older one is dropped. Both can change at runtime;
-    # turning one from false to true forgets an earlier enable.
+    # turning one from false to true forgets an earlier enable for its own stop reasons only.
     # Feedback lost, CAN transmit failed, arming timeout, motor left velocity mode:
     auto_reenable_after_power_loss: true
     # Motor fault (the fault code is logged at every stop):

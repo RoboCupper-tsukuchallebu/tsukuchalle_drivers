@@ -278,7 +278,7 @@ class DiffDriveNode(Node):
         self._stop_reenable_attempt_count = 0  # ENABLEs sent, since start.
         self._stop_reenable_attempts_in_a_row = 0  # Since the last ACTIVE or a person's ENABLE.
         self._stop_reenable_reason = 0  # The stop reason the current attempt is undoing.
-        self._stop_reenable_sent_at = 0.0  # time.monotonic() of the last automatic ENABLE.
+        self._enable_sent_at = 0.0  # time.monotonic() of the last ENABLE.
         # The fault codes forgotten at the last ENABLE, for /diagnostics while they are cleared.
         self._fault_codes_before_enable = NO_FAULT_CODE_TEXT
         # The motors were ACTIVE and nobody disabled them (a failed enable does not count).
@@ -400,16 +400,23 @@ class DiffDriveNode(Node):
         is_reenable_enabled = overrides.get("auto_reenable_after_power_loss",
                                             self._is_power_loss_reenable_enabled)
         if is_reenable_enabled and not self._is_power_loss_reenable_enabled:
-            # An old enable must not start the robot from a remote `ros2 param set`.
-            self._is_enable_intended = False
+            self._forget_old_enable_for(POWER_LOSS_STOP_REASONS)
         self._is_power_loss_reenable_enabled = is_reenable_enabled
         is_fault_reenable_enabled = overrides.get("auto_reenable_after_motor_fault",
                                                   self._is_fault_reenable_enabled)
         if is_fault_reenable_enabled and not self._is_fault_reenable_enabled:
-            self._is_enable_intended = False  # Same as above: a fault from before is not undone.
+            self._forget_old_enable_for(frozenset({STOP_REASON_MOTOR_FAULT}))
         self._is_fault_reenable_enabled = is_fault_reenable_enabled
         self._odometry.is_tf_enabled = overrides.get("publish_tf", self._odometry.is_tf_enabled)
         return SetParametersResult(successful=True)
+
+    def _forget_old_enable_for(self, stop_reasons: frozenset) -> None:
+        # A parameter turned on: an old enable must not start the robot from a remote
+        # `ros2 param set`. A stop of another reason keeps its retry, since each reason is
+        # decided by its own parameter alone. With no board, the stop reason is unknown.
+        bridge = self._bridge
+        if bridge is None or bridge.stop_reason in stop_reasons:
+            self._is_enable_intended = False
 
     def _on_cmd_vel(self, message: Twist) -> None:
         now = time.monotonic()
@@ -560,7 +567,8 @@ class DiffDriveNode(Node):
         self._requested = WheelTargets()
         self._last_command_time = None
         self._bridge.send(TYPE_ENABLE)
-        self._arming_deadline = time.monotonic() + STATE_WAIT_S
+        self._enable_sent_at = time.monotonic()
+        self._arming_deadline = self._enable_sent_at + STATE_WAIT_S
 
     def _finish_arming(self) -> None:
         self._arming_deadline = None
@@ -576,14 +584,16 @@ class DiffDriveNode(Node):
                 self._finish_rearming()
             elif self._arming_source == STOP_REENABLE_ARMING_SOURCE:
                 self._finish_stop_reenable(now)
-        elif now > self._arming_deadline and self._connection == ARMING:
+        elif self._connection == ARMING and self._has_automatic_enable_failed(now):
+            # Not the end (Issue #48, user decision 2026-12-04: only a person's disable ends
+            # it): the enable is still intended, so the stop path tries again as soon as both
+            # motors report no fault, without checking the pad, if the stop reason is allowed.
             self._arming_deadline = None
             self._connection = CONNECTED
             self._was_enabled = False
-            # Same as an abandoned wait: the power-loss path has no pad check and must not
-            # take over from a failed reconnect re-enable.
-            self._is_enable_intended = False
-            self.get_logger().error(f"auto re-enable failed: {self._describe_state()}")
+            self.get_logger().error(f"auto re-enable after board reconnect did not reach "
+                                    f"ACTIVE: {self._describe_state()}; handing over to the "
+                                    "automatic re-enable after a firmware stop")
         elif (self._arming_source == STOP_REENABLE_ARMING_SOURCE
               and self._has_automatic_enable_failed(now)):
             self._arming_deadline = None
@@ -606,7 +616,9 @@ class DiffDriveNode(Node):
         # timeout stops the motors. No retry limit (user decision): every loss is logged.
         if not self._is_board_ready:
             return
-        was_enabled = self._was_enabled or self._is_enabled_by_last_status(time.monotonic())
+        now = time.monotonic()
+        was_enabled = self._was_enabled or self._is_enabled_by_last_status(now)
+        is_stop_reenable_kept = self._is_stop_reenable_pending_by_last_status(now)
         state_name = STATE_NAMES.get(self._firmware_state, "unknown")
         self._close_bridge()
         self._was_enabled = was_enabled
@@ -620,9 +632,11 @@ class DiffDriveNode(Node):
         self._arming_deadline = None
         self._disable_requested_at = None
         self._previous_firmware_state = None
-        if not was_enabled:
-            # A stop that the reconnect path does not undo (a motor fault, a command timeout)
-            # is not undone after the reconnect either.
+        if not (was_enabled or is_stop_reenable_kept):
+            # A stop that neither path undoes (a command timeout, a parameter that is off) is
+            # not undone after the reconnect either. A stop that the stop path undoes (a motor
+            # fault, for instance) stays: the board that comes back still reports it, and the
+            # stop path waits for both motors to report no fault (Issue #48).
             self._is_enable_intended = False
         self.get_logger().error(f"lost the board: {error}; reconnecting "
                                 f"(was {state_name}, disconnect #{self._disconnect_count} "
@@ -642,6 +656,15 @@ class DiffDriveNode(Node):
                     and bridge.stop_reason in POWER_LOSS_STOP_REASONS)
         return bridge.state in (STATE_ARMING, STATE_ACTIVE) or (
             bridge.state == STATE_DISABLED and self._arming_deadline is not None)
+
+    def _is_stop_reenable_pending_by_last_status(self, now: float) -> bool:
+        # The same trust in the last STATUS as _is_enabled_by_last_status.
+        bridge = self._bridge
+        if not self._is_enable_intended or self._disable_requested_at is not None:
+            return False
+        if bridge.last_status_time is None or now - bridge.last_status_time > STATUS_STALE_S:
+            return False
+        return self._is_reenable_stop_pending()
 
     def _advance_reconnect(self, now: float) -> None:
         if self._connection == RECONNECTING:
@@ -779,8 +802,9 @@ class DiffDriveNode(Node):
 
     def _advance_stop_reenable(self, now: float) -> None:
         # No limit and no growing wait (Issue #48, user decision 2026-12-04). Nothing here gives
-        # up: _is_enable_intended is cleared by a person's disable, by turning a parameter on,
-        # and by a lost board that the reconnect does not enable again.
+        # up: _is_enable_intended is cleared by a person's disable, by turning on the parameter
+        # of the pending stop reason, by a lost board whose stop neither path undoes, and by
+        # the end of the pad wait after a reconnect (Issue #6; still open in Issue #48).
         if not self._is_stop_reenable_due(now):
             return
         reason = self._bridge.stop_reason
@@ -793,7 +817,6 @@ class DiffDriveNode(Node):
             f"{self._stop_reenable_attempts_in_a_row} in a row, "
             f"{self._stop_reenable_attempt_count} since start)")
         self._begin_arming(STOP_REENABLE_ARMING_SOURCE)
-        self._stop_reenable_sent_at = time.monotonic()
         self._diagnostics.publish()
 
     def _has_automatic_enable_failed(self, now: float) -> bool:
@@ -802,7 +825,7 @@ class DiffDriveNode(Node):
             return True
         return (bridge.state == STATE_DISABLED and bridge.last_status_time is not None
                 and bridge.last_status_time
-                >= self._stop_reenable_sent_at + AUTOMATIC_ENABLE_STATUS_MARGIN_S)
+                >= self._enable_sent_at + AUTOMATIC_ENABLE_STATUS_MARGIN_S)
 
     def _finish_stop_reenable(self, now: float) -> None:
         self._stop_reenable_count += 1
