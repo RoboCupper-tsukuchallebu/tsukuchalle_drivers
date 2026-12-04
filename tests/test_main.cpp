@@ -188,11 +188,99 @@ void testModeLossStops() {
     CHECK(controller.stopReason() == StopReason::modeLost);
 }
 
-void testCanTransmitFailureStops() {
+// Issue #48: one failed frame (already 100 ms without an acknowledgement) is survived. The
+// bridge stops only when failures go on for CAN_TRANSMIT_FAILURE_TOLERANCE_MS with no frame
+// acknowledged in between.
+constexpr std::uint32_t TOLERANCE_MS = bridge::CAN_TRANSMIT_FAILURE_TOLERANCE_MS;
+
+void keepAlive(Controller& controller, std::uint32_t nowMs) {
+    feedBoth(controller, nowMs);
+    CHECK(controller.setVelocity(0, 0, nowMs) == CommandResult::accepted);
+    (void)controller.tick(nowMs);
+}
+
+void testSingleCanTransmitFailureIsSurvived() {
     Controller controller = makeActiveController(0);
     controller.onCanTransmitFailure(1);
+    keepAlive(controller, 1);
+    CHECK(controller.state() == State::active);
+    CHECK(controller.stopReason() == StopReason::none);
+}
+
+void testCanTransmitFailuresThatPersistStop() {
+    Controller controller = makeActiveController(0);
+    controller.onCanTransmitFailure(1);
+    keepAlive(controller, TOLERANCE_MS);
+    CHECK(controller.state() == State::active);
+    controller.onCanTransmitFailure(1 + TOLERANCE_MS);
     CHECK(controller.state() == State::stopping);
     CHECK(controller.stopReason() == StopReason::canTransmitFailed);
+}
+
+void testCanTransmitFailureStreakAloneStopsAtTheNextTick() {
+    // The stop does not depend on a second failure report: the tick checks the streak too.
+    Controller controller = makeActiveController(0);
+    controller.onCanTransmitFailure(1);
+    keepAlive(controller, TOLERANCE_MS);
+    CHECK(controller.state() == State::active);
+    feedBoth(controller, 1 + TOLERANCE_MS);
+    (void)controller.tick(1 + TOLERANCE_MS);
+    CHECK(controller.state() == State::stopping);
+    CHECK(controller.stopReason() == StopReason::canTransmitFailed);
+}
+
+void testAcknowledgedFrameEndsTheFailureStreak() {
+    Controller controller = makeActiveController(0);
+    controller.onCanTransmitFailure(1);
+    controller.onCanTransmitSuccess();
+    controller.onCanTransmitFailure(1 + TOLERANCE_MS);
+    keepAlive(controller, 1 + TOLERANCE_MS);
+    CHECK(controller.state() == State::active);
+    controller.onCanTransmitFailure(1 + 2 * TOLERANCE_MS);
+    CHECK(controller.state() == State::stopping);
+    CHECK(controller.stopReason() == StopReason::canTransmitFailed);
+}
+
+void testFailuresWhileDisabledDoNotStopTheNextEnable() {
+    // With 24 V off every frame sent while DISABLED fails. That must not count against the
+    // next ENABLE once the motors are back.
+    Controller controller;
+    controller.onCanTransmitFailure(1);
+    controller.onCanTransmitFailure(1 + 5 * TOLERANCE_MS);
+    Output output;
+    const std::uint32_t enableMs = 2 + 5 * TOLERANCE_MS;
+    CHECK(controller.enable(enableMs, output) == CommandResult::accepted);
+    controller.onCanTransmitFailure(enableMs + 1);
+    feedBoth(controller, enableMs + 1);
+    (void)controller.tick(enableMs + 1);
+    CHECK(controller.state() == State::active);
+    CHECK(controller.stopReason() == StopReason::none);
+}
+
+void testArmingToleratesASingleFailureButNotAPersistentOne() {
+    Controller controller;
+    Output output;
+    CHECK(controller.enable(0, output) == CommandResult::accepted);
+    controller.onCanTransmitFailure(1);
+    (void)controller.tick(2);
+    CHECK(controller.state() == State::arming);
+    controller.onCanTransmitFailure(1 + TOLERANCE_MS);
+    CHECK(controller.state() == State::stopping);
+    CHECK(controller.stopReason() == StopReason::canTransmitFailed);
+}
+
+void testCanTransmitFailureStreakWorksAcrossMillisecondWrap() {
+    const std::uint32_t start = 0xFFFFFFF0U;
+    Controller controller = makeActiveController(start);
+    controller.onCanTransmitFailure(start + 1U);
+    keepAlive(controller, start + 20U);  // Past the wrap, still inside the tolerance.
+    CHECK(controller.state() == State::active);
+    controller.onCanTransmitFailure(start + 1U + TOLERANCE_MS);
+    CHECK(controller.state() == State::stopping);
+}
+
+void testToleranceIsTheProposedHundredMilliseconds() {
+    CHECK(bridge::CAN_TRANSMIT_FAILURE_TOLERANCE_MS == 100);
 }
 
 void testCanTransmitFailureWhileDisabledKeepsReason() {
@@ -349,7 +437,14 @@ int main() {
     testKeepsDisablingAfterStoppingFinishes();
     testArmingKeepsSendingZeroVelocity();
     testModeLossStops();
-    testCanTransmitFailureStops();
+    testSingleCanTransmitFailureIsSurvived();
+    testCanTransmitFailuresThatPersistStop();
+    testCanTransmitFailureStreakAloneStopsAtTheNextTick();
+    testAcknowledgedFrameEndsTheFailureStreak();
+    testFailuresWhileDisabledDoNotStopTheNextEnable();
+    testArmingToleratesASingleFailureButNotAPersistentOne();
+    testCanTransmitFailureStreakWorksAcrossMillisecondWrap();
+    testToleranceIsTheProposedHundredMilliseconds();
     testCanTransmitFailureWhileDisabledKeepsReason();
     testEnableSendsModesInOrder();
     testStaleVelocityModeDoesNotArm();

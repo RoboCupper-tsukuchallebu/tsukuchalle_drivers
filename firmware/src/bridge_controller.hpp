@@ -18,6 +18,11 @@ inline constexpr std::uint32_t ARMING_TIMEOUT_MS = 500;
 inline constexpr std::uint32_t STOPPING_DURATION_MS = 500;
 inline constexpr std::uint32_t VELOCITY_SEND_PERIOD_MS = 20;
 inline constexpr std::uint8_t FEEDBACK_INTERVAL_MS = 10;
+// Issue #48 (provisional, user to confirm): CAN transmit failures are survived until they have
+// gone on for this long with no frame acknowledged in between. One failure already means a frame
+// went unacknowledged for CAN_TRANSMIT_TIMEOUT_MS (main.cpp, 100 ms), so the bridge stops at the
+// second failure in a row, about 200 ms after the bus stopped acknowledging.
+inline constexpr std::uint32_t CAN_TRANSMIT_FAILURE_TOLERANCE_MS = 100;
 
 enum class State : std::uint8_t { disabled = 0, arming = 1, active = 2, stopping = 3 };
 
@@ -49,7 +54,10 @@ public:
     [[nodiscard]] CommandResult setVelocity(std::int16_t firstRpm, std::int16_t secondRpm,
                                             std::uint32_t nowMs);
     void onFeedback(const motor_protocol::Feedback& feedback, std::uint32_t nowMs);
+    // A frame was not acknowledged in time, or the transmit queue overflowed.
     void onCanTransmitFailure(std::uint32_t nowMs);
+    // A frame was acknowledged on the bus: ends a run of failures.
+    void onCanTransmitSuccess();
     [[nodiscard]] Output tick(std::uint32_t nowMs);
 
     [[nodiscard]] State state() const { return state_; }
@@ -67,6 +75,7 @@ private:
     [[nodiscard]] bool isAnyMotorFaulted() const;
     [[nodiscard]] bool isFeedbackLost(std::uint32_t nowMs) const;
     [[nodiscard]] bool areAllMotorsInVelocityMode() const;
+    [[nodiscard]] bool haveCanTransmitFailuresPersisted(std::uint32_t nowMs) const;
     void enterDisabled(std::uint32_t nowMs, Output& output);
 
     State state_ = State::disabled;
@@ -77,6 +86,9 @@ private:
     std::uint32_t lastCommandMs_ = 0;
     std::uint32_t stateEnteredMs_ = 0;
     std::uint32_t lastVelocitySendMs_ = 0;
+    // Time of the first failure of the current run of CAN transmit failures; empty once a frame
+    // is acknowledged or ENABLE starts afresh.
+    std::optional<std::uint32_t> firstCanTransmitFailureMs_;
     // Wraps below zero so that the first tick after boot sends immediately.
     std::uint32_t lastDisabledSendMs_ = 0U - DISABLED_REFRESH_PERIOD_MS;
 };
