@@ -102,7 +102,7 @@ stateDiagram-v2
     STOPPING --> DISABLED: 速度0を500ms送信後、0x105=0x09
 ```
 
-ファーム自身は停止後に自動復帰しない。再開にはENABLEが必要で、ACTIVEへの遷移時の目標速度は0とする。電源・通信の途絶からの再開は、ROS 2ノードが条件つきで行う（8章、Issue #44）。
+ファーム自身は停止後に自動復帰しない。再開にはENABLEが必要で、ACTIVEへの遷移時の目標速度は0とする。電源・通信の途絶とモーター故障からの再開は、ROS 2ノードが条件つきで行う（8章、Issue #44・#48）。
 ファームのハングは100msのハードウェアウォッチドッグでリセットし、起動直後から周期送信で無効化する。
 速度指令は最新値のみ保持して古い指令の遅延送信を防ぐ。`0x09`は未送信の設定フレームより優先する。
 回転中のBOOTSEL遷移を防ぐため、USB経由のリセットは無効で、書き込みにはBOOTボタンが必要。
@@ -131,12 +131,15 @@ flowchart LR
 
 - 起動時は無効で、`~/enable` を呼ぶまで指令を送らない。
 - `/joy` のボタンでも `~/enable` 相当を行う（立ち上がり検出、デッドマンと中立の条件つき、有効化の待ちは制御タイマで行いブロックしない）。無効化は条件なし。
-- 基板の USB 切断は再接続し、有効だった場合は中立（デッドマンを離しスティックが中立）を待って再有効化する（上限なし、毎回ログ）。ファーム側の停止のうち、電源・通信の途絶に由来するもの（`feedback lost`、`CAN transmit failed`、`arming timeout`、`motor left velocity mode`）は、次の項で自動に戻す。`motor fault` はその次の項で戻す。それ以外（`command timeout`、`disable requested`）は手動。
+- 基板の USB 切断は再接続し、有効だった場合は中立（デッドマンを離しスティックが中立）を待って再有効化する（上限なし、毎回ログ）。ファーム側の停止のうち、電源・通信の途絶に由来するもの（`feedback lost`、`CAN transmit failed`、`arming timeout`、`motor left velocity mode`）と `motor fault` は、次の項で自動に戻す。それ以外（`command timeout`、`disable requested`）は手動。
 - 入力指令が `command_timeout_s` 途絶えると、加減速制限に従って0へ下げる。
 - ファームが停止したら出力を0に戻す。再開には `~/enable` が必要で、0から加速する。ただし次の項の自動再有効化を除く。
-- 電源・通信の途絶からの自動再有効化（`auto_reenable_after_power_loss`、既定 true、Issue #44）: ノードが ACTIVE を見たあと（失敗した有効化は含まない）、ファームが `feedback lost`・`CAN transmit failed`・`arming timeout`・`motor left velocity mode` で DISABLED になり、**停止の前後に両モーターのフィードバックが0.1秒（ファームの feedback lost と同じ）以上どちらも途切れたのをノードが見て**、さらに**両モーターの新しいフィードバックが故障なしで戻った**ら、出力と指令を0にして ENABLE を送る（Start と同じ手順）。24V が本当に落ちれば必ず途切れるので、途切れを見ていない停止（モーター側の原因）は戻さない。デッドマンと中立の確認はしない（ユーザー決定「いつでも自動で戻す」）。試行は1秒に1回まで（arming の待ちが1.5秒なので、失敗が続くときの実際の間隔は約1.5秒以上）。arming が時間切れでも、その間にまた途切れたときだけ次の試行を送る。ACTIVE に届かない試行が10回続くと諦め、記録を消して ERROR を出す。モーター故障の経路が待っている間は、この経路は試行しない。`command timeout`、人が切った場合（Back、`~/enable` の `data: false`）は戻さない。USB 再接続の再有効化が失敗したとき、パラメータを false から true に変えたときも記録を消す。モーターの電源（24V）が戻ると、非常停止を解除した瞬間にもトルクが入り、`/cmd_vel` に指令があれば走り出す。
-- モーター故障からの自動再有効化（`auto_reenable_after_motor_fault`、既定 true、Issue #48）: ノードが ACTIVE を見たあと、ファームが ACTIVE から `motor fault` で止まるのを見たら（停止ごとに1回、故障コードつきで ERROR）、両モーターの新しいフィードバックが故障なしで戻るのを待って ENABLE を送る（`_begin_arming`、Start と同じ手順、デッドマンと中立の確認なし）。間隔と諦めの規則は `fault_reenable.py`（純粋関数）: この経路の試行が ACTIVE に届かない、または ACTIVE から `quick_refault_s`（10秒）未満でまた故障したら「すぐの再故障」。間は 1 s から、すぐの再故障が続くごとに倍（最大 10 s）。`refault_window_s`（10分）のうちに5回続いたら諦めて記録を消し ERROR（人の有効化まで DISABLED）。ACTIVE が 10 秒以上続けば数え直す。人の有効化で数え直し、人が切ったら取り消す。この経路が待っている間に試行が別の理由（arming timeout、電源断）で終わったときも、この経路が次を試す。間隔 1+2+4+8 秒なので、5回の再故障は必ず10分以内に収まり、10分の枠はほとんど効かない。数字は仮（要確認）。USB 再接続の経路は変えていない（motor fault で止まっていたら再接続後は戻さない）。
-- 自動再有効化のあとの速度（Issue #48）: 停止中も `/cmd_vel` を時刻つきで別に保持し、電源断・モーター故障の自動再有効化で ACTIVE になった時点で `min(0.5 s, command_timeout_s)` より新しければ、それを目標にする（出力は 0 から `limit_rate`）。自動の経路では settle の窓（`ENABLE_SETTLE_S`）を置かない（サービスで止まっていた間に溜まった指令が無いため）。人の有効化は従来どおり、無効中の指令を捨てる。
+- ファームの停止からの自動再有効化（Issue #44・#48）: ノードが ACTIVE を見たあと（失敗した有効化は含まない）、ファームが DISABLED で、停止の理由が許されていて、**両モーターの新しいフィードバックが故障なし（fault 0）**なら、出力と指令を0にして ENABLE を送る（`_begin_arming`、Start と同じ手順、デッドマンと中立の確認なし）。許すかは停止の理由ごとに、その理由のパラメータだけで決める: `feedback lost`・`arming timeout`・`CAN transmit failed`・`motor left velocity mode` は `auto_reenable_after_power_loss`、`motor fault` は `auto_reenable_after_motor_fault`（ともに既定 true）。フィードバックの途切れ（以前の「24V が落ちた証拠」の条件）は見ない。`command timeout`・`disable requested` は戻さない。
+  - 諦めず、間隔も延ばさない（ユーザー決定 2026-12-04）。試行の失敗は、ENABLE から `AUTOMATIC_ENABLE_STATUS_MARGIN_S`（0.05 s）以上あとに読んだ STATUS が DISABLED であること（ファームが拒んだ、または arming が終わった）か、arming の待ち（1.5 s）の時間切れで判断し、次の制御周期（20 ms）で次の ENABLE を送る。ノードが DISABLED を見てから 0.1 s 以内。ファームの STATUS は 10 Hz で、状態が変わってもすぐには送らないため、ファームが DISABLED に入ってからは最大約 0.12 s ＋送受の遅れ。故障が消えなければ待ち続ける（諦めではない）。
+  - 止めるのは人の無効化（Back、`~/enable` の `data: false`）だけ。人の有効化で「続けて失敗した回数」を数え直す。パラメータを false から true に変えたとき、USB 再接続の再有効化が失敗したとき、再接続の経路が戻さない停止の間に USB が切れたときも、有効化の記録を消す。
+  - 回数はログ（試行ごとに WARN、失敗ごとに ERROR、motor fault の停止ごとに故障コードつきの ERROR）と `/diagnostics`（`reenable_diagnostics.py`、`diagnostic_msgs/DiagnosticArray`、1 秒ごとと試行・復帰のたび）に出す。
+  - モーターの電源（24V）が戻ったときや故障が消えたときにトルクが入り、`/cmd_vel` に指令があれば走り出す。本当の故障でも、消えるたびに電流を流し直す（ユーザー決定）。
+- 自動再有効化のあとの速度（Issue #48）: 停止中も `/cmd_vel` を時刻つきで別に保持し、上の自動再有効化で ACTIVE になった時点で `min(0.5 s, command_timeout_s)` より新しければ、それを目標にする（出力は 0 から `limit_rate`）。自動の経路では settle の窓（`ENABLE_SETTLE_S`）を置かない（サービスで止まっていた間に溜まった指令が無いため）。人の有効化は従来どおり、無効中の指令を捨てる。
 - モーター内部に速度ループがあるので、ROS側に速度PIDは持たない。
 - ノードが落ちた場合はファームの指令タイムアウト（200ms）で止まる。
 - このMacではDocker DesktopがUDP 7400（ドメイン0）を占有しているため、`ROS_DOMAIN_ID=42` とする。

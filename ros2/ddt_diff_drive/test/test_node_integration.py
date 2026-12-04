@@ -1095,7 +1095,7 @@ class PowerLossReenableTest(NodeTestBase):
         self.firmware.arming_failures_remaining = 3
         self.firmware.start_feedback(2, 0)
         self.wait_for_enable_count(2)
-        self.release_all(2.0)
+        self.release_all(4.0)  # Longer than the old wait of 1.5 s plus the back-off of 2 s.
         self.assertEqual(self.firmware.enable_count, 2)
         self.assertEqual(self.firmware.state, STATE_DISABLED)
 

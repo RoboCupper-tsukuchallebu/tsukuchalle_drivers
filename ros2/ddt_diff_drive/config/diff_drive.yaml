@@ -36,23 +36,19 @@ diff_drive_node:
     # (20 Hz in compose): with 0, no Joy arrives while idle and it always gives up.
     auto_reenable_wait_s: 10.0
 
-    # When the firmware stops itself (feedback lost, CAN transmit failed, arming timeout, motor
-    # left velocity mode) and both motors report again, enable them again. No pad condition:
-    # releasing the emergency stop puts torque on and the robot moves if /cmd_vel has a command
-    # (user decision of Issue #44). Never after a disable by Back / ~/enable false (a motor fault has
-    # its own path below).
-    # Only after both motors were seen silent (a real power loss). One attempt per second at most
-    # (about 1.5 s in practice); gives up after 10 attempts that never reach ACTIVE. Can change at
-    # runtime; turning it from false to true forgets an earlier enable.
+    # When the firmware stops itself after a person's enable reached ACTIVE and both motors
+    # report again with no fault, enable them again (Issues #44 and #48). Each stop reason is
+    # decided by its own parameter alone. No pad condition: releasing the emergency stop or a
+    # fault that clears puts torque on, and the robot moves if /cmd_vel has a command.
+    # Never gives up and never waits longer (user decision 2026-12-04): after a failed attempt the
+    # next ENABLE goes within 0.1 s of the node seeing DISABLED. A fault that never clears is
+    # waited for. Only a disable by Back / ~/enable false ends it. Attempts are counted in the log
+    # and on /diagnostics. After a re-enable, a /cmd_vel younger than 0.5 s is followed from zero
+    # under max_acceleration_rpm_per_s; an older one is dropped. Both can change at runtime;
+    # turning one from false to true forgets an earlier enable.
+    # Feedback lost, CAN transmit failed, arming timeout, motor left velocity mode:
     auto_reenable_after_power_loss: true
-
-    # When the firmware stops for a motor fault and both motors report no fault again, enable
-    # them again (Issue #48). No pad condition. Waits 1 s, doubled after each quick re-fault
-    # (ACTIVE for less than 10 s, or never ACTIVE) up to 10 s; gives up (ERROR, stays DISABLED
-    # until enabled by hand) after 5 quick re-faults within 10 min. The fault code is logged at
-    # every stop. Never after a disable by Back / ~/enable false. Provisional numbers.
-    # After either automatic re-enable, a /cmd_vel younger than 0.5 s is followed from zero
-    # under max_acceleration_rpm_per_s; an older one is dropped.
+    # Motor fault (the fault code is logged at every stop):
     auto_reenable_after_motor_fault: true
 
     # Publish TF odom -> base_footprint next to /wheel/odom. Can change at runtime.
