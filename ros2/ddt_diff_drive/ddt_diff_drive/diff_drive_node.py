@@ -413,9 +413,9 @@ class DiffDriveNode(Node):
     def _forget_old_enable_for(self, stop_reasons: frozenset) -> None:
         # A parameter turned on: an old enable must not start the robot from a remote
         # `ros2 param set`. A stop of another reason keeps its retry, since each reason is
-        # decided by its own parameter alone. With no board, the stop reason is unknown.
-        bridge = self._bridge
-        if bridge is None or bridge.stop_reason in stop_reasons:
+        # decided by its own parameter alone. Without a usable board (reconnecting, or no
+        # STATUS yet) the stop reason is unknown, so the enable is forgotten.
+        if not self._is_board_ready or self._bridge.stop_reason in stop_reasons:
             self._is_enable_intended = False
 
     def _on_cmd_vel(self, message: Twist) -> None:

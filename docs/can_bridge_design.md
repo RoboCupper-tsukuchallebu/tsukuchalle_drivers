@@ -131,7 +131,7 @@ flowchart LR
 
 - 起動時は無効で、`~/enable` を呼ぶまで指令を送らない。
 - `/joy` のボタンでも `~/enable` 相当を行う（立ち上がり検出、デッドマンと中立の条件つき、有効化の待ちは制御タイマで行いブロックしない）。無効化は条件なし。
-- 基板の USB 切断は再接続し、有効だった場合は中立（デッドマンを離しスティックが中立）を待って再有効化する（上限なし、毎回ログ）。ファーム側の停止のうち、電源・通信の途絶に由来するもの（`feedback lost`、`CAN transmit failed`、`arming timeout`、`motor left velocity mode`）と `motor fault` は、次の項で自動に戻す。それ以外（`command timeout`、`disable requested`）は手動。
+- 基板の USB 切断は再接続し、有効だった場合は中立（デッドマンを離しスティックが中立）を待って再有効化する（上限なし、毎回ログ）。この再有効化が ACTIVE に届かないときは次の項の経路に引き継ぎ、以後はパッドを確かめない。ファーム側の停止のうち、電源・通信の途絶に由来するもの（`feedback lost`、`CAN transmit failed`、`arming timeout`、`motor left velocity mode`）と `motor fault` は、次の項で自動に戻す。それ以外（`command timeout`、`disable requested`）は手動。
 - 入力指令が `command_timeout_s` 途絶えると、加減速制限に従って0へ下げる。
 - ファームが停止したら出力を0に戻す。再開には `~/enable` が必要で、0から加速する。ただし次の項の自動再有効化を除く。
 - ファームの停止からの自動再有効化（Issue #44・#48）: ノードが ACTIVE を見たあと（失敗した有効化は含まない）、ファームが DISABLED で、停止の理由が許されていて、**両モーターの新しいフィードバックが故障なし（fault 0）**なら、出力と指令を0にして ENABLE を送る（`_begin_arming`、Start と同じ手順、デッドマンと中立の確認なし）。許すかは停止の理由ごとに、その理由のパラメータだけで決める: `feedback lost`・`arming timeout`・`CAN transmit failed`・`motor left velocity mode` は `auto_reenable_after_power_loss`、`motor fault` は `auto_reenable_after_motor_fault`（ともに既定 true）。フィードバックの途切れ（以前の「24V が落ちた証拠」の条件）は見ない。`command timeout`・`disable requested` は戻さない。

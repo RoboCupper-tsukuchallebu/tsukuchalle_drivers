@@ -401,7 +401,7 @@ docker compose exec drive id -u               # 1000
 - **基板はUSB給電のため、USBが抜けると停止処理を実行できません。24Vをすぐ遮断できる非常停止を用意してください。**
 - 基板はDISABLED中、0指令と無効化を100ms周期で送り続け、明示的なENABLEまで動かしません。
 - 指令200ms途絶、フィードバック100ms途絶、モーター故障、速度モード離脱、CAN送信失敗で、速度0を500ms送ってから無効化します。
-- ファーム自身は止まった後に自動復帰しません。USB 切断からの復帰はノードが行い、スティックとデッドマンが離されてから再有効化します。回数上限は無く、ログで確認してください。
+- ファーム自身は止まった後に自動復帰しません。USB 切断からの復帰はノードが行い、スティックとデッドマンが離されてから再有効化します。回数上限は無く、ログで確認してください。この再有効化が ACTIVE に届かなかったときは、次の項の経路に引き継ぎ、**以後はパッドを確かめません**。
 - **ファームの停止からの自動再有効化（Issue #44・#48）。** ノードがモーターの ACTIVE を見たあと（**Start や `~/enable true` が ACTIVE に届かず失敗したときは対象になりません**。非常停止中に押した Start も同じ）、ファームが次の理由で止まり、両モーターの新しいフィードバックが**故障なし（fault 0）**で届いていれば、ノードが出力と指令を 0 にして ENABLE を送り、トルクを入れ直します。
   - `feedback lost`・`CAN transmit failed`・`arming timeout`・`motor left velocity mode`: `auto_reenable_after_power_loss`（既定 true）で決まります。モーターのフィードバックが途切れたかどうかは問いません（モード離脱など、モーター側の原因でも戻します）。
   - `motor fault`: `auto_reenable_after_motor_fault`（既定 true）で決まります。停止のたびに故障コードを ERROR に出します（例 `firmware stopped for a motor fault (motor 2 fault 0x1E); enabling again as soon as both motors report no fault`）。故障コードは変わるたびにも出ます。モーターが故障を出したままなら、消えるまで待ち続けます（諦めではありません）。M1502A の故障が `0x09`（無効化）のあと消えるかは実機で確認していません。

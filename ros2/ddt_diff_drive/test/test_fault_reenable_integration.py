@@ -232,6 +232,16 @@ class ReenableAcrossDisconnectTest(FaultTestBase):
         self.wait_for_active()
         self.assertEqual(self.node._stop_reenable_count, 1)
 
+    def test_power_loss_parameter_does_not_decide_a_motor_fault_stop_across_a_replug(self):
+        self.set_parameter("auto_reenable_after_power_loss", False)
+        self.enable_by_pad()
+        self.fault_stop()
+        self.release_all(0.15)
+        self.replug_keeping_the_fault_stop()
+        self.clear_fault()
+        self.wait_for_enable_count(2, timeout_s=4.0)
+        self.wait_for_active()
+
     def test_back_while_unplugged_still_ends_it(self):
         self.enable_by_pad()
         self.fault_stop()
