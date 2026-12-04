@@ -39,11 +39,21 @@ diff_drive_node:
     # When the firmware stops itself (feedback lost, CAN transmit failed, arming timeout, motor
     # left velocity mode) and both motors report again, enable them again. No pad condition:
     # releasing the emergency stop puts torque on and the robot moves if /cmd_vel has a command
-    # (user decision of Issue #44). Never after a motor fault or a disable by Back / ~/enable false.
+    # (user decision of Issue #44). Never after a disable by Back / ~/enable false (a motor fault has
+    # its own path below).
     # Only after both motors were seen silent (a real power loss). One attempt per second at most
     # (about 1.5 s in practice); gives up after 10 attempts that never reach ACTIVE. Can change at
     # runtime; turning it from false to true forgets an earlier enable.
     auto_reenable_after_power_loss: true
+
+    # When the firmware stops for a motor fault and both motors report no fault again, enable
+    # them again (Issue #48). No pad condition. Waits 1 s, doubled after each quick re-fault
+    # (ACTIVE for less than 10 s, or never ACTIVE) up to 10 s; gives up (ERROR, stays DISABLED
+    # until enabled by hand) after 5 quick re-faults within 10 min. The fault code is logged at
+    # every stop. Never after a disable by Back / ~/enable false. Provisional numbers.
+    # After either automatic re-enable, a /cmd_vel younger than 0.5 s is followed from zero
+    # under max_acceleration_rpm_per_s; an older one is dropped.
+    auto_reenable_after_motor_fault: true
 
     # Publish TF odom -> base_footprint next to /wheel/odom. Can change at runtime.
     publish_tf: true

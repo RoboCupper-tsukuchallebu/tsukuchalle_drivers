@@ -123,7 +123,7 @@ class MotorFaultReenableTest(FaultTestBase):
         self.assertFalse(results[0].successful)
 
     def test_logs_the_fault_code_at_every_stop(self):
-        logger = mock.MagicMock(wraps=self.node.get_logger())
+        logger = mock.MagicMock()  # Not wrapping: rclpy ties throttling to the call site.
         with mock.patch.object(self.node, "get_logger", return_value=logger):
             self.enable_by_pad()
             self.fault_stop(FAULT_CODE)

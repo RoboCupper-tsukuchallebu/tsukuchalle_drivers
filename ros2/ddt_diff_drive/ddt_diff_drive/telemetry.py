@@ -20,6 +20,12 @@ class BridgeTelemetry:
         # the stall, and that poll's wait returns late, so the gap says nothing about the
         # motors.
         self.last_outage_ended_at = None
+        # motor id -> the last non-zero fault code it reported, kept after the fault clears, so
+        # that a stop seen later can still name it (Issue #48).
+        self.last_fault_codes: dict[int, int] = {}
+
+    def forget_fault_codes(self) -> None:
+        self.last_fault_codes = {}
 
     def note_poll(self, polled_at: float) -> None:
         """Call when the wait for the port returns, before reading it (not before the wait)."""
@@ -44,3 +50,5 @@ class BridgeTelemetry:
             self.last_outage_ended_at = received_at
         self._newest_received_at = received_at
         self.feedbacks[feedback.motor_id] = (feedback, received_at)
+        if feedback.fault != 0:
+            self.last_fault_codes = {**self.last_fault_codes, feedback.motor_id: feedback.fault}
