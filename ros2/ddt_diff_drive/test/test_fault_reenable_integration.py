@@ -184,6 +184,23 @@ class MotorFaultBackOffTest(FaultTestBase):
         self.wait_for_enable_count(6, timeout_s=1.5)
         self.assertEqual(self.firmware.enable_count, 6)
 
+    def test_enable_service_while_active_does_not_reset_the_count(self):
+        # Something that calls ~/enable true again and again must not lift the give-up.
+        self.enable_by_pad()
+        self.fault_stop()
+        self.refault_after_reenable(2)
+        self.clear_fault()
+        self.wait_for_enable_count(3)
+        self.wait_for_active()
+        self.assertTrue(self.call_enable(True).success)
+        self.assertEqual(self.firmware.enable_count, 3)  # ACTIVE: no ENABLE was sent.
+        self.fault_stop()
+        self.refault_after_reenable(4)
+        self.clear_fault()
+        self.release_all(1.5)
+        self.assertEqual(self.firmware.enable_count, 4)
+        self.assertFalse(self.node._is_enable_intended)
+
     def test_long_active_run_starts_the_count_again(self):
         self.enable_by_pad()
         self.fault_stop()
